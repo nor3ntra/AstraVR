@@ -24,7 +24,6 @@ mod app {
     use astravr::physics::PhysicsWorld;
     use glam::{Quat, Vec3};
     use std::{error::Error, ffi::CStr, time::{Duration, Instant}};
-    use std::ffi::CString;
 
     const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
 
@@ -341,7 +340,7 @@ mod app {
                 None,
             )?
         };
-        let shader_entry = CStr::from_bytes_with_nul(b"main\\0")?;
+        let shader_entry = CStr::from_bytes_with_nul(b"main\0")?;
         let shader_stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
