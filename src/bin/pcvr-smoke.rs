@@ -24,6 +24,7 @@ mod app {
     use astravr::physics::PhysicsWorld;
     use glam::{Quat, Vec3};
     use std::{error::Error, ffi::CStr, time::{Duration, Instant}};
+    use std::ffi::CString;
 
     const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
 
@@ -310,6 +311,99 @@ mod app {
             )?
         };
 
+        // Compile the embedded WGSL diagnostic primitive to SPIR-V and create
+        // a real Vulkan graphics pipeline for both eye swapchains.
+        let pipeline_layout = unsafe {
+            vk_device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default(),
+                None,
+            )?
+        };
+        let vertex_spirv = compile_wgsl_stage(
+            DIAGNOSTIC_SHADER,
+            naga::ShaderStage::Vertex,
+            "vs_main",
+        )?;
+        let fragment_spirv = compile_wgsl_stage(
+            DIAGNOSTIC_SHADER,
+            naga::ShaderStage::Fragment,
+            "fs_main",
+        )?;
+        let vertex_module = unsafe {
+            vk_device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&vertex_spirv),
+                None,
+            )?
+        };
+        let fragment_module = unsafe {
+            vk_device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&fragment_spirv),
+                None,
+            )?
+        };
+        let shader_entry = CStr::from_bytes_with_nul(b"main\\0")?;
+        let shader_stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vertex_module)
+                .name(shader_entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fragment_module)
+                .name(shader_entry),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(&blend_attachments);
+        let dynamic_states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+        ];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default()
+            .dynamic_states(&dynamic_states);
+        let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&shader_stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterization)
+            .multisample_state(&multisample)
+            .color_blend_state(&blend)
+            .dynamic_state(&dynamic)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0);
+        let graphics_pipeline = unsafe {
+            vk_device.create_graphics_pipelines(
+                vk::PipelineCache::null(),
+                std::slice::from_ref(&pipeline_info),
+                None,
+            )
+            .map_err(|(_, error)| other_error(&format!("Vulkan graphics pipeline creation failed: {error:?}")))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| other_error("Vulkan returned no graphics pipeline."))?
+        };
+        unsafe {
+            vk_device.destroy_shader_module(vertex_module, None);
+            vk_device.destroy_shader_module(fragment_module, None);
+        }
+
         let left_extent = vk::Extent2D {
             width: view_configs[0].recommended_image_rect_width,
             height: view_configs[0].recommended_image_rect_height,
@@ -594,11 +688,11 @@ mod app {
             // Distinct per-eye palettes make stereo routing and eye ordering easy to inspect.
             unsafe {
                 render_eye(
-                    &vk_device, queue, render_pass, command_buffer, &mut left,
+                    &vk_device, queue, render_pass, graphics_pipeline, command_buffer, &mut left,
                     [0.035, 0.025, 0.095, 1.0], [0.10, 0.78, 0.96, 1.0],
                 )?;
                 render_eye(
-                    &vk_device, queue, render_pass, command_buffer, &mut right,
+                    &vk_device, queue, render_pass, graphics_pipeline, command_buffer, &mut right,
                     [0.015, 0.075, 0.085, 1.0], [0.98, 0.56, 0.12, 1.0],
                 )?;
             }
@@ -677,6 +771,8 @@ mod app {
                 vk_device.destroy_framebuffer(buffer.framebuffer, None);
                 vk_device.destroy_image_view(buffer.view, None);
             }
+            vk_device.destroy_pipeline(graphics_pipeline, None);
+            vk_device.destroy_pipeline_layout(pipeline_layout, None);
             vk_device.destroy_command_pool(command_pool, None);
             vk_device.destroy_render_pass(render_pass, None);
             vk_device.destroy_device(None);
@@ -747,6 +843,7 @@ mod app {
         device: &Device,
         queue: vk::Queue,
         render_pass: vk::RenderPass,
+        graphics_pipeline: vk::Pipeline,
         command_buffer: vk::CommandBuffer,
         eye: &mut EyeSwapchain,
         background: [f32; 4],
@@ -852,6 +949,26 @@ mod app {
             &[vk::ClearRect { rect: marker, base_array_layer: 0, layer_count: 1 }],
         );
 
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: eye.extent.width as f32,
+            height: eye.extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let scissor = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: eye.extent,
+        };
+        device.cmd_set_viewport(command_buffer, 0, std::slice::from_ref(&viewport));
+        device.cmd_set_scissor(command_buffer, 0, std::slice::from_ref(&scissor));
+        device.cmd_bind_pipeline(
+            command_buffer,
+            vk::PipelineBindPoint::GRAPHICS,
+            graphics_pipeline,
+        );
+        device.cmd_draw(command_buffer, 3, 1, 0, 0);
         device.cmd_end_render_pass(command_buffer);
         device.end_command_buffer(command_buffer)?;
         let submit = [vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&command_buffer))];
@@ -859,6 +976,68 @@ mod app {
         device.queue_wait_idle(queue)?;
         eye.handle.release_image()?;
         Ok(())
+    }
+
+    const DIAGNOSTIC_SHADER: &str = r#"
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) color: vec3<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
+    let positions = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, -0.62),
+        vec2<f32>(0.62, 0.50),
+        vec2<f32>(-0.62, 0.50),
+    );
+    let colors = array<vec3<f32>, 3>(
+        vec3<f32>(0.10, 0.88, 0.98),
+        vec3<f32>(0.98, 0.48, 0.18),
+        vec3<f32>(0.28, 0.90, 0.42),
+    );
+    var output: VertexOutput;
+    output.position = vec4<f32>(positions[index], 0.45, 1.0);
+    output.color = colors[index];
+    return output;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(input.color, 1.0);
+}
+"#;
+
+    fn compile_wgsl_stage(
+        source: &str,
+        stage: naga::ShaderStage,
+        entry_point: &str,
+    ) -> Result<Vec<u32>, Box<dyn Error>> {
+        let module = naga::front::wgsl::parse_str(source)
+            .map_err(|error| other_error(&format!("WGSL parse failed: {}", error.emit_to_string(source))))?;
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .map_err(|error| other_error(&format!("WGSL validation failed: {error}")))?;
+
+        let options = naga::back::spv::Options {
+            lang_version: (1, 3),
+            ..Default::default()
+        };
+        let pipeline_options = naga::back::spv::PipelineOptions {
+            shader_stage: stage,
+            entry_point: entry_point.to_owned(),
+        };
+        let words = naga::back::spv::write_vec(
+            &module,
+            &info,
+            &options,
+            Some(&pipeline_options),
+        )
+        .map_err(|error| other_error(&format!("WGSL SPIR-V generation failed: {error}")))?;
+        Ok(words)
     }
 
     fn pinch_grip(joints: Option<&xr::HandJointLocations>) -> Option<f32> {
