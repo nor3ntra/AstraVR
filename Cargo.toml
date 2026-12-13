@@ -24,10 +24,11 @@ openxr = { version = "0.22", optional = true, features = ["loaded"] }
 rapier3d = { version = "0.28", optional = true, features = ["simd-stable"] }
 ufbx = { version = "0.11.7", optional = true }
 naga = { version = "30.0.1", optional = true, default-features = false, features = ["wgsl-in", "spv-out"] }
+libloading = { version = "0.9", optional = true }
 
 [dev-dependencies]
 approx = "0.5"
 
 [features]
 default = []
-pcvr-runtime = ["dep:ash", "dep:openxr", "dep:rapier3d", "dep:ufbx", "dep:naga"]
+pcvr-runtime = ["dep:ash", "dep:openxr", "dep:rapier3d", "dep:ufbx", "dep:naga", "dep:libloading"]
