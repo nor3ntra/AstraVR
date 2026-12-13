@@ -34,6 +34,9 @@ mod app {
     struct FrameBuffer {
         framebuffer: vk::Framebuffer,
         view: vk::ImageView,
+        depth_image: vk::Image,
+        depth_memory: vk::DeviceMemory,
+        depth_view: vk::ImageView,
     }
 
     struct EyeSwapchain {
@@ -399,13 +402,27 @@ mod app {
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let depth_attachment = vk::AttachmentDescription::default()
+            .format(vk::Format::D32_SFLOAT)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let depth_reference = vk::AttachmentReference {
+            attachment: 1,
+            layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        };
         let color_reference = vk::AttachmentReference {
             attachment: 0,
             layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         };
         let subpass = vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-            .color_attachments(std::slice::from_ref(&color_reference));
+            .color_attachments(std::slice::from_ref(&color_reference))
+            .depth_stencil_attachment(&depth_reference);
         let dependency = vk::SubpassDependency {
             src_subpass: vk::SUBPASS_EXTERNAL,
             dst_subpass: 0,
@@ -417,7 +434,7 @@ mod app {
         let render_pass = unsafe {
             vk_device.create_render_pass(
                 &vk::RenderPassCreateInfo::default()
-                    .attachments(std::slice::from_ref(&attachment))
+                    .attachments(&[attachment, depth_attachment])
                     .subpasses(std::slice::from_ref(&subpass))
                     .dependencies(std::slice::from_ref(&dependency)),
                 None,
@@ -504,6 +521,12 @@ mod app {
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
         let blend = vk::PipelineColorBlendStateCreateInfo::default()
             .attachments(&blend_attachments);
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(true)
+            .depth_write_enable(true)
+            .depth_compare_op(vk::CompareOp::LESS)
+            .min_depth_bounds(0.0)
+            .max_depth_bounds(1.0);
         let dynamic_states = [
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
@@ -517,6 +540,7 @@ mod app {
             .viewport_state(&viewport_state)
             .rasterization_state(&rasterization)
             .multisample_state(&multisample)
+            .depth_stencil_state(&depth_stencil)
             .color_blend_state(&blend)
             .dynamic_state(&dynamic)
             .layout(pipeline_layout)
@@ -547,10 +571,10 @@ mod app {
             height: view_configs[1].recommended_image_rect_height,
         };
         let mut left = create_eye_swapchain(
-            &session, &vk_device, render_pass, color_format, left_extent,
+            &session, &vk_device, &memory_properties, render_pass, color_format, left_extent,
         )?;
         let mut right = create_eye_swapchain(
-            &session, &vk_device, render_pass, color_format, right_extent,
+            &session, &vk_device, &memory_properties, render_pass, color_format, right_extent,
         )?;
 
         let command_pool = unsafe {
@@ -1114,6 +1138,9 @@ mod app {
             for buffer in left_buffers.into_iter().chain(right_buffers) {
                 vk_device.destroy_framebuffer(buffer.framebuffer, None);
                 vk_device.destroy_image_view(buffer.view, None);
+                vk_device.destroy_image_view(buffer.depth_view, None);
+                vk_device.destroy_image(buffer.depth_image, None);
+                vk_device.free_memory(buffer.depth_memory, None);
             }
             vk_device.destroy_buffer(gpu_mesh.buffer, None);
             vk_device.free_memory(gpu_mesh.memory, None);
@@ -1131,6 +1158,7 @@ mod app {
     fn create_eye_swapchain(
         session: &xr::Session<xr::Vulkan>,
         device: &Device,
+        memory_properties: &vk::PhysicalDeviceMemoryProperties,
         render_pass: vk::RenderPass,
         format: vk::Format,
         extent: vk::Extent2D,
@@ -1168,18 +1196,91 @@ mod app {
                     None,
                 )?
             };
+            let depth_image = unsafe {
+                device.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(vk::Format::D32_SFLOAT)
+                        .extent(vk::Extent3D {
+                            width: extent.width,
+                            height: extent.height,
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                        .initial_layout(vk::ImageLayout::UNDEFINED),
+                    None,
+                )?
+            };
+            let depth_requirements = unsafe { device.get_image_memory_requirements(depth_image) };
+            let depth_memory_type = (0..memory_properties.memory_type_count)
+                .find(|index| {
+                    (depth_requirements.memory_type_bits & (1 << index)) != 0
+                        && memory_properties.memory_types[*index as usize]
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
+                .or_else(|| {
+                    (0..memory_properties.memory_type_count).find(|index| {
+                        (depth_requirements.memory_type_bits & (1 << index)) != 0
+                    })
+                })
+                .ok_or_else(|| other_error("No compatible Vulkan memory type for depth attachment."))?;
+            let depth_memory = unsafe {
+                device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(depth_requirements.size)
+                        .memory_type_index(depth_memory_type),
+                    None,
+                )?
+            };
+            if let Err(error) = unsafe { device.bind_image_memory(depth_image, depth_memory, 0) } {
+                unsafe {
+                    device.free_memory(depth_memory, None);
+                    device.destroy_image(depth_image, None);
+                    device.destroy_image_view(view, None);
+                }
+                return Err(error.into());
+            }
+            let depth_view = unsafe {
+                device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(depth_image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(vk::Format::D32_SFLOAT)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::DEPTH,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }),
+                    None,
+                )?
+            };
+            let framebuffer_attachments = [view, depth_view];
             let framebuffer = unsafe {
                 device.create_framebuffer(
                     &vk::FramebufferCreateInfo::default()
                         .render_pass(render_pass)
-                        .attachments(std::slice::from_ref(&view))
+                        .attachments(&framebuffer_attachments)
                         .width(extent.width)
                         .height(extent.height)
                         .layers(1),
                     None,
                 )?
             };
-            buffers.push(FrameBuffer { framebuffer, view });
+            buffers.push(FrameBuffer {
+                framebuffer,
+                view,
+                depth_image,
+                depth_memory,
+                depth_view,
+            });
         }
 
         Ok(EyeSwapchain { handle, extent, buffers })
@@ -1206,9 +1307,14 @@ mod app {
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
         )?;
 
-        let clear_values = [vk::ClearValue {
-            color: vk::ClearColorValue { float32: background },
-        }];
+        let clear_values = [
+            vk::ClearValue {
+                color: vk::ClearColorValue { float32: background },
+            },
+            vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 },
+            },
+        ];
         device.cmd_begin_render_pass(
             command_buffer,
             &vk::RenderPassBeginInfo::default()
