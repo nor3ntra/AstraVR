@@ -18,6 +18,7 @@ mod app {
         Device, Entry as VulkanEntry, Instance as VulkanInstance,
     };
     use openxr as xr;
+    use astravr::asset::inspect_fbx;
     use astravr::hand::FingerHand;
     use std::{error::Error, ffi::CStr, time::{Duration, Instant}};
 
@@ -35,6 +36,34 @@ mod app {
     }
 
     pub fn run() -> Result<(), Box<dyn Error>> {
+        // Optional authorized avatar asset: inspect its hierarchy and deformation metadata
+        // before entering the runtime. Rendering/skinning upload is a separate pipeline stage.
+        let args = std::env::args().skip(1).collect::<Vec<_>>();
+        if let Some(index) = args.iter().position(|arg| arg == "--avatar") {
+            let asset_path = args.get(index + 1)
+                .ok_or_else(|| other_error("--avatar requires a path to an authorized FBX file."))?;
+            let summary = inspect_fbx(asset_path).map_err(|message| other_error(&message))?;
+            println!(
+                "Avatar FBX loaded: {} nodes, {} meshes, {} bone nodes.",
+                summary.nodes.len(),
+                summary.meshes.len(),
+                summary.nodes.iter().filter(|node| node.is_bone).count()
+            );
+            for mesh in &summary.meshes {
+                println!(
+                    "  mesh={} vertices={} triangles={} skin_deformers={} blend_shapes={}",
+                    mesh.name, mesh.vertex_count, mesh.triangle_count,
+                    mesh.skin_deformer_count, mesh.blend_shapes.len()
+                );
+                for blend_shape in &mesh.blend_shapes {
+                    println!("    morph={blend_shape}");
+                }
+            }
+            for warning in &summary.warnings {
+                eprintln!("FBX warning: {warning}");
+            }
+        }
+
         // OpenXR selects the active runtime. Do not load or hard-code VDXR directly.
         let xr_entry = unsafe { xr::Entry::load(&())? };
         let available = xr_entry.enumerate_extensions()?;
