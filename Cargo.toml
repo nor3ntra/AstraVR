@@ -21,7 +21,7 @@ thiserror = "2"
 [target.'cfg(windows)'.dependencies]
 ash = { version = "0.38", optional = true }
 openxr = { version = "0.22", optional = true, features = ["loaded"] }
-rapier3d = { version = "0.26", optional = true, features = ["simd-stable"] }
+rapier3d = { version = "0.27", optional = true, features = ["simd-stable"] }
 ufbx = { version = "0.11.7", optional = true }
 
 [dev-dependencies]
