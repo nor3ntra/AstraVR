@@ -19,7 +19,7 @@ mod app {
     };
     use openxr as xr;
     use xr::sys::Handle as _;
-    use astravr::asset::load_fbx;
+    use astravr::asset::{load_fbx, FbxAsset};
     use astravr::avatar::{solve_full_body, FullBodyLengths, FullBodyTargets};
     use astravr::retarget::map_avatar;
     use astravr::hand::FingerHand;
@@ -40,6 +40,19 @@ mod app {
         handle: xr::Swapchain<xr::Vulkan>,
         extent: vk::Extent2D,
         buffers: Vec<FrameBuffer>,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct GpuVertex {
+        position: [f32; 3],
+        color: [f32; 3],
+    }
+
+    struct GpuMesh {
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+        vertex_count: u32,
     }
 
     pub fn run() -> Result<(), Box<dyn Error>> {
@@ -223,6 +236,18 @@ mod app {
             )
         };
         let queue = unsafe { vk_device.get_device_queue(queue_family_index, 0) };
+
+        let memory_properties = unsafe {
+            vk_instance.get_physical_device_memory_properties(physical_device)
+        };
+        let gpu_mesh = unsafe {
+            create_preview_gpu_mesh(&vk_device, &memory_properties, avatar_asset.as_ref())?
+        };
+        println!(
+            "Vulkan mesh uploaded: {} vertices ({} triangle(s)).",
+            gpu_mesh.vertex_count,
+            gpu_mesh.vertex_count / 3
+        );
 
         let (session, mut frame_waiter, mut frame_stream) = unsafe {
             xr_instance.create_session::<xr::Vulkan>(
@@ -419,7 +444,28 @@ mod app {
                 .module(fragment_module)
                 .name(shader_entry),
         ];
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let vertex_bindings = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: std::mem::size_of::<GpuVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        }];
+        let vertex_attributes = [
+            vk::VertexInputAttributeDescription {
+                location: 0,
+                binding: 0,
+                format: vk::Format::R32G32B32_SFLOAT,
+                offset: 0,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 1,
+                binding: 0,
+                format: vk::Format::R32G32B32_SFLOAT,
+                offset: 12,
+            },
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&vertex_bindings)
+            .vertex_attribute_descriptions(&vertex_attributes);
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
@@ -959,11 +1005,11 @@ mod app {
             // Distinct per-eye palettes make stereo routing and eye ordering easy to inspect.
             unsafe {
                 render_eye(
-                    &vk_device, queue, render_pass, graphics_pipeline, command_buffer, &mut left,
+                    &vk_device, queue, render_pass, graphics_pipeline, &gpu_mesh, command_buffer, &mut left,
                     [0.035, 0.025, 0.095, 1.0], [0.10, 0.78, 0.96, 1.0],
                 )?;
                 render_eye(
-                    &vk_device, queue, render_pass, graphics_pipeline, command_buffer, &mut right,
+                    &vk_device, queue, render_pass, graphics_pipeline, &gpu_mesh, command_buffer, &mut right,
                     [0.015, 0.075, 0.085, 1.0], [0.98, 0.56, 0.12, 1.0],
                 )?;
             }
@@ -1048,6 +1094,8 @@ mod app {
                 vk_device.destroy_framebuffer(buffer.framebuffer, None);
                 vk_device.destroy_image_view(buffer.view, None);
             }
+            vk_device.destroy_buffer(gpu_mesh.buffer, None);
+            vk_device.free_memory(gpu_mesh.memory, None);
             vk_device.destroy_pipeline(graphics_pipeline, None);
             vk_device.destroy_pipeline_layout(pipeline_layout, None);
             vk_device.destroy_command_pool(command_pool, None);
@@ -1121,6 +1169,7 @@ mod app {
         queue: vk::Queue,
         render_pass: vk::RenderPass,
         graphics_pipeline: vk::Pipeline,
+        gpu_mesh: &GpuMesh,
         command_buffer: vk::CommandBuffer,
         eye: &mut EyeSwapchain,
         background: [f32; 4],
@@ -1245,7 +1294,13 @@ mod app {
             vk::PipelineBindPoint::GRAPHICS,
             graphics_pipeline,
         );
-        device.cmd_draw(command_buffer, 3, 1, 0, 0);
+        device.cmd_bind_vertex_buffers(
+            command_buffer,
+            0,
+            std::slice::from_ref(&gpu_mesh.buffer),
+            &[0],
+        );
+        device.cmd_draw(command_buffer, gpu_mesh.vertex_count, 1, 0, 0);
         device.cmd_end_render_pass(command_buffer);
         device.end_command_buffer(command_buffer)?;
         let submit = [vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&command_buffer))];
@@ -1256,26 +1311,21 @@ mod app {
     }
 
     const DIAGNOSTIC_SHADER: &str = r#"
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec3<f32>,
+}
+
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec3<f32>,
 }
 
 @vertex
-fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
-    let positions = array<vec2<f32>, 3>(
-        vec2<f32>(0.0, -0.62),
-        vec2<f32>(0.62, 0.50),
-        vec2<f32>(-0.62, 0.50),
-    );
-    let colors = array<vec3<f32>, 3>(
-        vec3<f32>(0.10, 0.88, 0.98),
-        vec3<f32>(0.98, 0.48, 0.18),
-        vec3<f32>(0.28, 0.90, 0.42),
-    );
+fn vs_main(input: VertexInput) -> VertexOutput {
     var output: VertexOutput;
-    output.position = vec4<f32>(positions[index], 0.45, 1.0);
-    output.color = colors[index];
+    output.position = vec4<f32>(input.position, 1.0);
+    output.color = input.color;
     return output;
 }
 
@@ -1284,6 +1334,106 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(input.color, 1.0);
 }
 "#;
+
+    fn build_preview_vertices(asset: Option<&FbxAsset>) -> Vec<GpuVertex> {
+        let Some(mesh) = asset.and_then(|asset| asset.meshes.first()) else {
+            return vec![
+                GpuVertex { position: [-0.62, -0.55, 0.50], color: [0.10, 0.88, 0.98] },
+                GpuVertex { position: [0.62, -0.55, 0.50], color: [0.98, 0.48, 0.18] },
+                GpuVertex { position: [0.0, 0.62, 0.50], color: [0.28, 0.90, 0.42] },
+            ];
+        };
+
+        let Some(first) = mesh.vertices.first() else {
+            return build_preview_vertices(None);
+        };
+        let mut min = Vec3::from_array(first.position);
+        let mut max = min;
+        for vertex in mesh.vertices.iter().take(1_000_000) {
+            let point = Vec3::from_array(vertex.position);
+            min = min.min(point);
+            max = max.max(point);
+        }
+
+        let center = (min + max) * 0.5;
+        let extents = max - min;
+        let largest_extent = extents.max_element().max(0.001);
+        let scale = 1.35 / largest_extent;
+        let mut output = Vec::with_capacity(mesh.vertices.len().min(1_000_000));
+
+        for vertex in mesh.vertices.iter().take(1_000_000) {
+            let point = (Vec3::from_array(vertex.position) - center) * scale;
+            let normal = Vec3::from_array(vertex.normal).normalize_or_zero();
+            let light = (0.35 + 0.65 * normal.dot(Vec3::new(-0.3, 0.8, 0.5).normalize()).abs())
+                .clamp(0.25, 1.0);
+            output.push(GpuVertex {
+                position: [point.x, point.y, (0.5 + point.z * 0.12).clamp(0.05, 0.95)],
+                color: [
+                    (0.62 * light).clamp(0.0, 1.0),
+                    (0.72 * light).clamp(0.0, 1.0),
+                    (0.88 * light).clamp(0.0, 1.0),
+                ],
+            });
+        }
+
+        if output.is_empty() || output.len() % 3 != 0 {
+            return build_preview_vertices(None);
+        }
+        output
+    }
+
+    unsafe fn create_preview_gpu_mesh(
+        device: &Device,
+        memory_properties: &vk::PhysicalDeviceMemoryProperties,
+        asset: Option<&FbxAsset>,
+    ) -> Result<GpuMesh, Box<dyn Error>> {
+        let vertices = build_preview_vertices(asset);
+        let byte_size = (vertices.len() * std::mem::size_of::<GpuVertex>()) as u64;
+        let buffer = device.create_buffer(
+            &vk::BufferCreateInfo::default()
+                .size(byte_size)
+                .usage(vk::BufferUsageFlags::VERTEX_BUFFER)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE),
+            None,
+        )?;
+        let requirements = device.get_buffer_memory_requirements(buffer);
+        let desired = vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let memory_type = (0..memory_properties.memory_type_count)
+            .find(|index| {
+                (requirements.memory_type_bits & (1 << index)) != 0
+                    && memory_properties.memory_types[*index as usize]
+                        .property_flags
+                        .contains(desired)
+            })
+            .ok_or_else(|| other_error("No host-visible coherent Vulkan memory type for mesh upload."))?;
+
+        let memory = device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(memory_type),
+            None,
+        )?;
+        if let Err(error) = device.bind_buffer_memory(buffer, memory, 0) {
+            device.free_memory(memory, None);
+            device.destroy_buffer(buffer, None);
+            return Err(error.into());
+        }
+
+        let mapped = device.map_memory(memory, 0, byte_size, vk::MemoryMapFlags::empty())?;
+        ptr::copy_nonoverlapping(
+            vertices.as_ptr() as *const u8,
+            mapped as *mut u8,
+            byte_size as usize,
+        );
+        device.unmap_memory(memory);
+
+        Ok(GpuMesh {
+            buffer,
+            memory,
+            vertex_count: vertices.len() as u32,
+        })
+    }
 
     fn compile_wgsl_stage(
         source: &str,
