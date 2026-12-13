@@ -18,6 +18,7 @@ mod app {
         Device, Entry as VulkanEntry, Instance as VulkanInstance,
     };
     use openxr as xr;
+    use xr::sys::Handle as _;
     use astravr::asset::inspect_fbx;
     use astravr::avatar::{solve_full_body, FullBodyLengths, FullBodyTargets};
     use astravr::hand::FingerHand;
