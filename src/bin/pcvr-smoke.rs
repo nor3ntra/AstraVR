@@ -18,6 +18,7 @@ mod app {
         Device, Entry as VulkanEntry, Instance as VulkanInstance,
     };
     use openxr as xr;
+    use xr::sys::Handle as XrHandle;
     use xr::sys::Handle as _;
     use astravr::asset::load_fbx;
     use astravr::avatar::{solve_full_body, FullBodyLengths, FullBodyTargets};
@@ -98,6 +99,8 @@ mod app {
         enabled.khr_vulkan_enable2 = true;
         enabled.ext_hand_tracking = available.ext_hand_tracking;
         enabled.ext_eye_gaze_interaction = available.ext_eye_gaze_interaction;
+        enabled.fb_body_tracking = available.fb_body_tracking;
+        enabled.meta_body_tracking_full_body = available.meta_body_tracking_full_body;
         let xr_instance = xr_entry.create_instance(
             &xr::ApplicationInfo {
                 application_name: "AstraVR",
