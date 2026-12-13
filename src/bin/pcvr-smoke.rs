@@ -20,6 +20,7 @@ mod app {
     use openxr as xr;
     use astravr::asset::inspect_fbx;
     use astravr::hand::FingerHand;
+    use astravr::interaction::{GrabState, Grabbable, RigidPose};
     use astravr::locomotion::{step_climbing, ClimbAnchors};
     use astravr::physics::PhysicsWorld;
     use glam::{Quat, Vec3};
@@ -465,6 +466,16 @@ mod app {
             Vec3::new(0.12, 1.1, 1.4),
             0.9,
         );
+        // A small generic test sphere exercises hand-relative grabs and physics release.
+        // It is intentionally a neutral prop, not a weapon or weapon accessory.
+        let prop_spawn = Vec3::new(0.0, 1.05, -0.52);
+        let prop_body = physics_world.add_dynamic_ball(prop_spawn, 0.075, 0.9, 0.12);
+        let mut prop_grabbable = Grabbable::new(RigidPose {
+            position: prop_spawn,
+            rotation: Quat::IDENTITY,
+        });
+        let mut previous_prop_hand_position: Option<Vec3> = None;
+
         physics_world.step(1.0 / 90.0);
 
         let mut player_position: Option<Vec3> = None;
@@ -623,6 +634,74 @@ mod app {
                     xr::SpaceLocationFlags::POSITION_VALID
                 );
 
+            let left_hand_rotation = Quat::from_xyzw(
+                left_hand_location.pose.orientation.x,
+                left_hand_location.pose.orientation.y,
+                left_hand_location.pose.orientation.z,
+                left_hand_location.pose.orientation.w,
+            ).normalize();
+            let right_hand_rotation = Quat::from_xyzw(
+                right_hand_location.pose.orientation.x,
+                right_hand_location.pose.orientation.y,
+                right_hand_location.pose.orientation.z,
+                right_hand_location.pose.orientation.w,
+            ).normalize();
+            let left_rigid_pose = RigidPose {
+                position: left_hand_stage,
+                rotation: left_hand_rotation,
+            };
+            let right_rigid_pose = RigidPose {
+                position: right_hand_stage,
+                rotation: right_hand_rotation,
+            };
+
+            match prop_grabbable.state {
+                GrabState::Free => {
+                    let left_can_grab = left_hand_valid
+                        && left_grip_value > 0.70
+                        && left_hand_stage.distance(prop_grabbable.pose.position) < 0.22;
+                    let right_can_grab = right_hand_valid
+                        && right_grip_value > 0.70
+                        && right_hand_stage.distance(prop_grabbable.pose.position) < 0.22;
+
+                    if left_can_grab && prop_grabbable.grab(0, left_rigid_pose) {
+                        previous_prop_hand_position = Some(left_hand_stage);
+                        let _ = physics_world.set_linear_velocity(prop_body, Vec3::ZERO);
+                        println!("Grabbed generic test prop with left hand.");
+                    } else if right_can_grab && prop_grabbable.grab(1, right_rigid_pose) {
+                        previous_prop_hand_position = Some(right_hand_stage);
+                        let _ = physics_world.set_linear_velocity(prop_body, Vec3::ZERO);
+                        println!("Grabbed generic test prop with right hand.");
+                    }
+                }
+                GrabState::Held { hand } => {
+                    let (valid, grip, hand_pose, hand_position) = if hand == 0 {
+                        (left_hand_valid, left_grip_value, left_rigid_pose, left_hand_stage)
+                    } else {
+                        (right_hand_valid, right_grip_value, right_rigid_pose, right_hand_stage)
+                    };
+
+                    if !valid || grip < 0.25 {
+                        let release_velocity = previous_prop_hand_position
+                            .map(|previous| ((hand_position - previous) / frame_dt).clamp_length_max(8.0))
+                            .unwrap_or(Vec3::ZERO);
+                        let _ = prop_grabbable.release(release_velocity, Vec3::ZERO);
+                        let _ = physics_world.set_translation(prop_body, prop_grabbable.pose.position);
+                        let _ = physics_world.set_linear_velocity(
+                            prop_body,
+                            prop_grabbable.linear_velocity,
+                        );
+                        previous_prop_hand_position = None;
+                        println!("Released generic test prop; linear velocity={:?}", prop_grabbable.linear_velocity);
+                    } else {
+                        prop_grabbable.update_held(hand_pose);
+                        previous_prop_hand_position = Some(hand_position);
+                        let _ = physics_world.set_translation(prop_body, prop_grabbable.pose.position);
+                        let _ = physics_world.set_linear_velocity(prop_body, Vec3::ZERO);
+                    }
+                }
+            }
+
             let left_contact = if left_hand_valid && left_grip_value > 0.55 {
                 physics_world.closest_surface_contact(left_hand_stage, 0.16)
             } else {
@@ -761,6 +840,7 @@ mod app {
             frame_stream,
             hand_trackers,
             physics_world,
+            prop_grabbable,
             xr_instance,
         ));
 
