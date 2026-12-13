@@ -1,0 +1,566 @@
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("AstraVR's pcvr-smoke executable is Windows-only.");
+}
+
+#[cfg(windows)]
+fn main() {
+    if let Err(error) = app::run() {
+        eprintln!("AstraVR PCVR startup failed: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+mod app {
+    use ash::{
+        vk::{self, Handle},
+        Device, Entry as VulkanEntry, Instance as VulkanInstance,
+    };
+    use openxr as xr;
+    use std::{error::Error, ffi::CStr, time::Duration};
+
+    const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
+
+    struct FrameBuffer {
+        framebuffer: vk::Framebuffer,
+        view: vk::ImageView,
+    }
+
+    struct EyeSwapchain {
+        handle: xr::Swapchain<xr::Vulkan>,
+        extent: vk::Extent2D,
+        buffers: Vec<FrameBuffer>,
+    }
+
+    pub fn run() -> Result<(), Box<dyn Error>> {
+        // OpenXR selects the active runtime. Do not load or hard-code VDXR directly.
+        let xr_entry = unsafe { xr::Entry::load(&())? };
+        let available = xr_entry.enumerate_extensions()?;
+        if !available.khr_vulkan_enable2 {
+            return Err(other_error(
+                "The active OpenXR runtime does not expose XR_KHR_vulkan_enable2.",
+            ));
+        }
+
+        let mut enabled = xr::ExtensionSet::default();
+        enabled.khr_vulkan_enable2 = true;
+        let xr_instance = xr_entry.create_instance(
+            &xr::ApplicationInfo {
+                application_name: "AstraVR",
+                application_version: 1,
+                engine_name: "AstraVR",
+                engine_version: 1,
+                api_version: xr::Version::new(1, 0, 0),
+            },
+            &enabled,
+            &[],
+            &(),
+        )?;
+
+        let runtime = xr_instance.properties()?;
+        println!(
+            "OpenXR runtime: {} (version {})",
+            runtime.runtime_name, runtime.runtime_version
+        );
+        let system = xr_instance.system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)?;
+        let blend_modes = xr_instance.enumerate_environment_blend_modes(system, VIEW_TYPE)?;
+        let blend_mode = *blend_modes
+            .first()
+            .ok_or_else(|| other_error("The runtime exposes no stereo blend mode."))?;
+
+        // Use the Vulkan device selected by OpenXR for this headset/runtime.
+        let vk_entry = unsafe { VulkanEntry::load()? };
+        let requested_vk_version = vk::make_api_version(0, 1, 1, 0);
+        let requested_xr_version = xr::Version::new(1, 1, 0);
+        let requirements = xr_instance.graphics_requirements::<xr::Vulkan>(system)?;
+        if requested_xr_version < requirements.min_api_version_supported
+            || requested_xr_version.major() > requirements.max_api_version_supported.major()
+        {
+            return Err(other_error(&format!(
+                "OpenXR requires Vulkan between {} and {}. AstraVR currently requests Vulkan 1.1.",
+                requirements.min_api_version_supported,
+                requirements.max_api_version_supported
+            )));
+        }
+
+        let app_info = vk::ApplicationInfo::default()
+            .application_version(1)
+            .engine_version(1)
+            .api_version(requested_vk_version);
+
+        let raw_vk_instance = unsafe {
+            xr_instance
+                .create_vulkan_instance(
+                    system,
+                    std::mem::transmute(vk_entry.static_fn().get_instance_proc_addr),
+                    &vk::InstanceCreateInfo::default().application_info(&app_info) as *const _
+                        as *const _,
+                )?
+                .map_err(|result| other_error(&format!("Vulkan instance creation failed: {result:?}")))?
+        };
+        let vk_instance = unsafe {
+            VulkanInstance::load(
+                vk_entry.static_fn(),
+                vk::Instance::from_raw(raw_vk_instance as _),
+            )
+        };
+
+        let physical_device = vk::PhysicalDevice::from_raw(unsafe {
+            xr_instance.vulkan_graphics_device(
+                system,
+                vk_instance.handle().as_raw() as _,
+            )? as _
+        });
+        let properties = unsafe { vk_instance.get_physical_device_properties(physical_device) };
+        let gpu_name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
+            .to_string_lossy();
+        println!("OpenXR-selected Vulkan GPU: {gpu_name}");
+
+        let queue_family_index = unsafe {
+            vk_instance
+                .get_physical_device_queue_family_properties(physical_device)
+        }
+        .iter()
+        .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+        .ok_or_else(|| other_error("The OpenXR-selected GPU has no graphics queue."))?
+            as u32;
+
+        let queue_priority = [1.0_f32];
+        let queue_info = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family_index)
+            .queue_priorities(&queue_priority);
+        let device_info = vk::DeviceCreateInfo::default().queue_create_infos(&[queue_info]);
+
+        let raw_vk_device = unsafe {
+            xr_instance
+                .create_vulkan_device(
+                    system,
+                    std::mem::transmute(vk_entry.static_fn().get_instance_proc_addr),
+                    physical_device.as_raw() as _,
+                    &device_info as *const _ as *const _,
+                )?
+                .map_err(|result| other_error(&format!("Vulkan device creation failed: {result:?}")))?
+        };
+        let vk_device = unsafe {
+            Device::load(
+                vk_instance.fp_v1_0(),
+                vk::Device::from_raw(raw_vk_device as _),
+            )
+        };
+        let queue = unsafe { vk_device.get_device_queue(queue_family_index, 0) };
+
+        let (session, mut frame_waiter, mut frame_stream) = unsafe {
+            xr_instance.create_session::<xr::Vulkan>(
+                system,
+                &xr::vulkan::SessionCreateInfo {
+                    instance: vk_instance.handle().as_raw() as _,
+                    physical_device: physical_device.as_raw() as _,
+                    device: vk_device.handle().as_raw() as _,
+                    queue_family_index,
+                    queue_index: 0,
+                },
+            )?
+        };
+
+        let view_configs = xr_instance.enumerate_view_configuration_views(system, VIEW_TYPE)?;
+        if view_configs.len() != 2 {
+            return Err(other_error(&format!(
+                "AstraVR's first renderer currently expects 2 stereo views; runtime reported {}.",
+                view_configs.len()
+            )));
+        }
+
+        let supported_formats = session.enumerate_swapchain_formats()?;
+        let candidates = [
+            vk::Format::R8G8B8A8_SRGB,
+            vk::Format::B8G8R8A8_SRGB,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::B8G8R8A8_UNORM,
+        ];
+        let color_format = candidates
+            .into_iter()
+            .find(|format| supported_formats.contains(&(format.as_raw() as i64)))
+            .ok_or_else(|| other_error("The runtime exposes no supported 8-bit RGBA/BGRA swapchain format."))?;
+
+        let attachment = vk::AttachmentDescription::default()
+            .format(color_format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let color_reference = vk::AttachmentReference {
+            attachment: 0,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        };
+        let subpass = vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(std::slice::from_ref(&color_reference));
+        let dependency = vk::SubpassDependency {
+            src_subpass: vk::SUBPASS_EXTERNAL,
+            dst_subpass: 0,
+            src_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            dst_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            ..Default::default()
+        };
+        let render_pass = unsafe {
+            vk_device.create_render_pass(
+                &vk::RenderPassCreateInfo::default()
+                    .attachments(std::slice::from_ref(&attachment))
+                    .subpasses(std::slice::from_ref(&subpass))
+                    .dependencies(std::slice::from_ref(&dependency)),
+                None,
+            )?
+        };
+
+        let left_extent = vk::Extent2D {
+            width: view_configs[0].recommended_image_rect_width,
+            height: view_configs[0].recommended_image_rect_height,
+        };
+        let right_extent = vk::Extent2D {
+            width: view_configs[1].recommended_image_rect_width,
+            height: view_configs[1].recommended_image_rect_height,
+        };
+        let left = create_eye_swapchain(
+            &session, &vk_device, render_pass, color_format, left_extent,
+        )?;
+        let right = create_eye_swapchain(
+            &session, &vk_device, render_pass, color_format, right_extent,
+        )?;
+
+        let command_pool = unsafe {
+            vk_device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(queue_family_index)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?
+        };
+        let command_buffers = unsafe {
+            vk_device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?
+        };
+        let command_buffer = command_buffers[0];
+        let space = session.create_reference_space(
+            xr::ReferenceSpaceType::LOCAL,
+            xr::Posef::IDENTITY,
+        )?;
+
+        println!("AstraVR stereo test plate ready. Press Ctrl+C in this console to exit.");
+        let mut events = xr::EventDataBuffer::new();
+        let mut session_running = false;
+        'main: loop {
+            while let Some(event) = xr_instance.poll_event(&mut events)? {
+                match event {
+                    xr::Event::SessionStateChanged(changed) => match changed.state() {
+                        xr::SessionState::READY => {
+                            session.begin(VIEW_TYPE)?;
+                            session_running = true;
+                            println!("OpenXR session running.");
+                        }
+                        xr::SessionState::STOPPING => {
+                            session.end()?;
+                            session_running = false;
+                        }
+                        xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
+                            break 'main;
+                        }
+                        _ => {}
+                    },
+                    xr::Event::InstanceLossPending(_) => break 'main,
+                    _ => {}
+                }
+            }
+
+            if !session_running {
+                std::thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+
+            let frame_state = frame_waiter.wait()?;
+            frame_stream.begin()?;
+            if !frame_state.should_render {
+                frame_stream.end(frame_state.predicted_display_time, blend_mode, &[])?;
+                continue;
+            }
+
+            let (_, located_views) = session.locate_views(
+                VIEW_TYPE,
+                frame_state.predicted_display_time,
+                &space,
+            )?;
+            if located_views.len() != 2 {
+                frame_stream.end(frame_state.predicted_display_time, blend_mode, &[])?;
+                continue;
+            }
+
+            // Distinct per-eye palettes make stereo routing and eye ordering easy to inspect.
+            unsafe {
+                render_eye(
+                    &vk_device, queue, render_pass, command_buffer, &left,
+                    [0.035, 0.025, 0.095, 1.0], [0.10, 0.78, 0.96, 1.0],
+                )?;
+                render_eye(
+                    &vk_device, queue, render_pass, command_buffer, &right,
+                    [0.015, 0.075, 0.085, 1.0], [0.98, 0.56, 0.12, 1.0],
+                )?;
+            }
+
+            let left_rect = xr::Rect2Di {
+                offset: xr::Offset2Di { x: 0, y: 0 },
+                extent: xr::Extent2Di {
+                    width: left_extent.width as i32,
+                    height: left_extent.height as i32,
+                },
+            };
+            let right_rect = xr::Rect2Di {
+                offset: xr::Offset2Di { x: 0, y: 0 },
+                extent: xr::Extent2Di {
+                    width: right_extent.width as i32,
+                    height: right_extent.height as i32,
+                },
+            };
+            let projection = xr::CompositionLayerProjection::new()
+                .space(&space)
+                .views(&[
+                    xr::CompositionLayerProjectionView::new()
+                        .pose(located_views[0].pose)
+                        .fov(located_views[0].fov)
+                        .sub_image(
+                            xr::SwapchainSubImage::new()
+                                .swapchain(&left.handle)
+                                .image_array_index(0)
+                                .image_rect(left_rect),
+                        ),
+                    xr::CompositionLayerProjectionView::new()
+                        .pose(located_views[1].pose)
+                        .fov(located_views[1].fov)
+                        .sub_image(
+                            xr::SwapchainSubImage::new()
+                                .swapchain(&right.handle)
+                                .image_array_index(0)
+                                .image_rect(right_rect),
+                        ),
+                ]);
+            frame_stream.end(
+                frame_state.predicted_display_time,
+                blend_mode,
+                &[&projection],
+            )?;
+        }
+
+        // Destroy OpenXR objects before Vulkan resources they reference.
+        let EyeSwapchain { handle: left_handle, buffers: left_buffers, .. } = left;
+        let EyeSwapchain { handle: right_handle, buffers: right_buffers, .. } = right;
+        drop((
+            left_handle,
+            right_handle,
+            space,
+            session,
+            frame_waiter,
+            frame_stream,
+            xr_instance,
+        ));
+
+        unsafe {
+            vk_device.queue_wait_idle(queue)?;
+            for buffer in left_buffers.into_iter().chain(right_buffers) {
+                vk_device.destroy_framebuffer(buffer.framebuffer, None);
+                vk_device.destroy_image_view(buffer.view, None);
+            }
+            vk_device.destroy_command_pool(command_pool, None);
+            vk_device.destroy_render_pass(render_pass, None);
+            vk_device.destroy_device(None);
+            vk_instance.destroy_instance(None);
+        }
+        println!("AstraVR exited cleanly.");
+        Ok(())
+    }
+
+    fn create_eye_swapchain(
+        session: &xr::Session<xr::Vulkan>,
+        device: &Device,
+        render_pass: vk::RenderPass,
+        format: vk::Format,
+        extent: vk::Extent2D,
+    ) -> Result<EyeSwapchain, Box<dyn Error>> {
+        let handle = session.create_swapchain(&xr::SwapchainCreateInfo {
+            create_flags: xr::SwapchainCreateFlags::EMPTY,
+            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                | xr::SwapchainUsageFlags::SAMPLED,
+            format: format.as_raw() as i64,
+            sample_count: 1,
+            width: extent.width,
+            height: extent.height,
+            face_count: 1,
+            array_size: 1,
+            mip_count: 1,
+        })?;
+
+        let images = handle.enumerate_images()?;
+        let mut buffers = Vec::with_capacity(images.len());
+        for image in images {
+            let image = vk::Image::from_raw(image);
+            let view = unsafe {
+                device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }),
+                    None,
+                )?
+            };
+            let framebuffer = unsafe {
+                device.create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(render_pass)
+                        .attachments(std::slice::from_ref(&view))
+                        .width(extent.width)
+                        .height(extent.height)
+                        .layers(1),
+                    None,
+                )?
+            };
+            buffers.push(FrameBuffer { framebuffer, view });
+        }
+
+        Ok(EyeSwapchain { handle, extent, buffers })
+    }
+
+    unsafe fn render_eye(
+        device: &Device,
+        queue: vk::Queue,
+        render_pass: vk::RenderPass,
+        command_buffer: vk::CommandBuffer,
+        eye: &EyeSwapchain,
+        background: [f32; 4],
+        accent: [f32; 4],
+    ) -> Result<(), Box<dyn Error>> {
+        let image_index = eye.handle.acquire_image()?;
+        eye.handle.wait_image(xr::Duration::INFINITE)?;
+
+        device.reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty())?;
+        device.begin_command_buffer(
+            command_buffer,
+            &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+        )?;
+
+        let clear_values = [vk::ClearValue {
+            color: vk::ClearColorValue { float32: background },
+        }];
+        device.cmd_begin_render_pass(
+            command_buffer,
+            &vk::RenderPassBeginInfo::default()
+                .render_pass(render_pass)
+                .framebuffer(eye.buffers[image_index as usize].framebuffer)
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: eye.extent,
+                })
+                .clear_values(&clear_values),
+            vk::SubpassContents::INLINE,
+        );
+
+        let w = eye.extent.width as i32;
+        let h = eye.extent.height as i32;
+        let panel = vk::Rect2D {
+            offset: vk::Offset2D { x: w / 6, y: h / 5 },
+            extent: vk::Extent2D {
+                width: (w * 2 / 3) as u32,
+                height: (h * 3 / 5) as u32,
+            },
+        };
+        let panel_attachment = vk::ClearAttachment {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            color_attachment: 0,
+            clear_value: vk::ClearValue {
+                color: vk::ClearColorValue { float32: [0.82, 0.85, 0.90, 1.0] },
+            },
+        };
+        device.cmd_clear_attachments(
+            command_buffer,
+            std::slice::from_ref(&panel_attachment),
+            &[vk::ClearRect { rect: panel, base_array_layer: 0, layer_count: 1 }],
+        );
+
+        let header = vk::Rect2D {
+            offset: vk::Offset2D { x: panel.offset.x, y: panel.offset.y },
+            extent: vk::Extent2D {
+                width: panel.extent.width,
+                height: (h / 28).max(2) as u32,
+            },
+        };
+        let accent_attachment = vk::ClearAttachment {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            color_attachment: 0,
+            clear_value: vk::ClearValue {
+                color: vk::ClearColorValue { float32: accent },
+            },
+        };
+        device.cmd_clear_attachments(
+            command_buffer,
+            std::slice::from_ref(&accent_attachment),
+            &[vk::ClearRect { rect: header, base_array_layer: 0, layer_count: 1 }],
+        );
+
+        let centerline = vk::Rect2D {
+            offset: vk::Offset2D {
+                x: panel.offset.x + panel.extent.width as i32 / 2 - (w / 180).max(1),
+                y: panel.offset.y + panel.extent.height as i32 / 4,
+            },
+            extent: vk::Extent2D {
+                width: (w / 90).max(2) as u32,
+                height: (panel.extent.height / 2) as u32,
+            },
+        };
+        device.cmd_clear_attachments(
+            command_buffer,
+            std::slice::from_ref(&accent_attachment),
+            &[vk::ClearRect { rect: centerline, base_array_layer: 0, layer_count: 1 }],
+        );
+
+        let marker = vk::Rect2D {
+            offset: vk::Offset2D {
+                x: panel.offset.x + panel.extent.width as i32 / 10,
+                y: panel.offset.y + panel.extent.height as i32 * 4 / 5,
+            },
+            extent: vk::Extent2D {
+                width: (panel.extent.width / 5) as u32,
+                height: (h / 60).max(2) as u32,
+            },
+        };
+        device.cmd_clear_attachments(
+            command_buffer,
+            std::slice::from_ref(&accent_attachment),
+            &[vk::ClearRect { rect: marker, base_array_layer: 0, layer_count: 1 }],
+        );
+
+        device.cmd_end_render_pass(command_buffer);
+        device.end_command_buffer(command_buffer)?;
+        let submit = [vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&command_buffer))];
+        device.queue_submit(queue, &submit, vk::Fence::null())?;
+        device.queue_wait_idle(queue)?;
+        eye.handle.release_image()?;
+        Ok(())
+    }
+
+    fn other_error(message: &str) -> Box<dyn Error> {
+        std::io::Error::new(std::io::ErrorKind::Other, message.to_owned()).into()
+    }
+}
