@@ -19,7 +19,7 @@ mod app {
     };
     use openxr as xr;
     use xr::sys::Handle as _;
-    use astravr::asset::inspect_fbx;
+    use astravr::asset::load_fbx;
     use astravr::avatar::{solve_full_body, FullBodyLengths, FullBodyTargets};
     use astravr::hand::FingerHand;
     use astravr::interaction::{GrabState, Grabbable, RigidPose};
@@ -42,30 +42,45 @@ mod app {
     }
 
     pub fn run() -> Result<(), Box<dyn Error>> {
-        // Optional authorized avatar asset: inspect its hierarchy and deformation metadata
-        // before entering the runtime. Rendering/skinning upload is a separate pipeline stage.
+        // Optional authorized avatar asset: import engine-owned geometry, skeleton,
+        // skinning and morph buffers before entering the runtime.
         let args = std::env::args().skip(1).collect::<Vec<_>>();
-        if let Some(index) = args.iter().position(|arg| arg == "--avatar") {
+        let avatar_asset = if let Some(index) = args.iter().position(|arg| arg == "--avatar") {
             let asset_path = args.get(index + 1)
                 .ok_or_else(|| other_error("--avatar requires a path to an authorized FBX file."))?;
-            let summary = inspect_fbx(asset_path).map_err(|message| other_error(&message))?;
+            Some(load_fbx(asset_path).map_err(|message| other_error(&message))?)
+        } else {
+            None
+        };
+
+        if let Some(asset) = avatar_asset.as_ref() {
             println!(
-                "Avatar FBX loaded: {} nodes, {} meshes, {} bone nodes.",
-                summary.nodes.len(),
-                summary.meshes.len(),
-                summary.nodes.iter().filter(|node| node.is_bone).count()
+                "Avatar FBX loaded into runtime buffers: {} nodes, {} skeleton nodes, {} meshes.",
+                asset.summary.nodes.len(),
+                asset.skeleton.len(),
+                asset.meshes.len()
             );
-            for mesh in &summary.meshes {
+            let bone_count = asset.skeleton.iter().filter(|node| node.is_bone).count();
+            println!("  bones={bone_count}");
+            for mesh in &asset.meshes {
+                let morph_count = mesh.morph_targets.len();
+                let influenced_vertices = mesh.skin_weights.iter()
+                    .filter(|weights| weights.iter().any(|weight| weight.weight > 0.0))
+                    .count();
                 println!(
-                    "  mesh={} vertices={} triangles={} skin_deformers={} blend_shapes={}",
-                    mesh.name, mesh.vertex_count, mesh.triangle_count,
-                    mesh.skin_deformer_count, mesh.blend_shapes.len()
+                    "  mesh={} render_vertices={} triangles={} skin_bones={} weighted_vertices={} morph_targets={}",
+                    mesh.name,
+                    mesh.vertices.len(),
+                    mesh.indices.len() / 3,
+                    mesh.bones.len(),
+                    influenced_vertices,
+                    morph_count
                 );
-                for blend_shape in &mesh.blend_shapes {
-                    println!("    morph={blend_shape}");
+                for morph in &mesh.morph_targets {
+                    println!("    morph={} offsets={}", morph.name, morph.position_offsets.len());
                 }
             }
-            for warning in &summary.warnings {
+            for warning in &asset.summary.warnings {
                 eprintln!("FBX warning: {warning}");
             }
         }
@@ -993,6 +1008,7 @@ mod app {
             eye_gaze_pose,
             physics_world,
             prop_grabbable,
+            avatar_asset,
             xr_instance,
         ));
 
