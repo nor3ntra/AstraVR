@@ -1,10 +1,19 @@
 //! Rapier-backed rigid-body world for generic interactable props and scene collision.
 
 use rapier3d::prelude::{
-    vector, BroadPhaseMultiSap, CCDSolver, ColliderBuilder, ColliderHandle, ColliderSet,
+    BroadPhaseBvh, Capsule, CharacterLength, ColliderBuilder, ColliderSet,
     ImpulseJointSet, IntegrationParameters, IslandManager, MultibodyJointSet, NarrowPhase,
-    PhysicsPipeline, Real, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Vector,
+    Isometry, KinematicCharacterController, PhysicsPipeline, QueryFilter, Real,
+    RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Vector,
 };
+
+/// The character-controller movement result for one requested player displacement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacterMove {
+    pub translation: glam::Vec3,
+    pub grounded: bool,
+    pub sliding_down_slope: bool,
+}
 
 /// A pose copied out of Rapier into the engine's glam coordinate types.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,7 +28,7 @@ pub struct PhysicsWorld {
     gravity: Vector<Real>,
     integration: IntegrationParameters,
     islands: IslandManager,
-    broad_phase: BroadPhaseMultiSap,
+    broad_phase: BroadPhaseBvh,
     narrow_phase: NarrowPhase,
     bodies: RigidBodySet,
     colliders: ColliderSet,
@@ -44,7 +53,7 @@ impl PhysicsWorld {
             gravity: Vector::new(0.0, -9.81, 0.0),
             integration,
             islands: IslandManager::new(),
-            broad_phase: BroadPhaseMultiSap::new(),
+            broad_phase: BroadPhaseBvh::new(),
             narrow_phase: NarrowPhase::new(),
             bodies: RigidBodySet::new(),
             colliders: ColliderSet::new(),
@@ -153,6 +162,70 @@ impl PhysicsWorld {
         );
     }
 
+    /// Resolve a player capsule against the latest physics scene using Rapier's
+    /// kinematic character controller (wall sliding, slope rules, ground snap).
+    pub fn move_player_capsule(
+        &self,
+        position: glam::Vec3,
+        radius: f32,
+        half_height: f32,
+        desired_translation: glam::Vec3,
+        dt_seconds: f32,
+    ) -> Option<CharacterMove> {
+        if !position.is_finite()
+            || !desired_translation.is_finite()
+            || !radius.is_finite()
+            || !half_height.is_finite()
+            || !dt_seconds.is_finite()
+            || radius <= 0.0
+            || half_height <= 0.0
+            || dt_seconds <= 0.0
+        {
+            return None;
+        }
+
+        let shape = Capsule::new_y(half_height, radius);
+        let character_position = Isometry::translation(position.x, position.y, position.z);
+        let controller = KinematicCharacterController {
+            up: Vector::y(),
+            offset: CharacterLength::Absolute(0.015),
+            slide: true,
+            max_slope_climb_angle: 50.0_f32.to_radians(),
+            min_slope_slide_angle: 55.0_f32.to_radians(),
+            snap_to_ground: Some(CharacterLength::Absolute(0.08)),
+            ..Default::default()
+        };
+
+        let query_pipeline = self.broad_phase.as_query_pipeline(
+            self.narrow_phase.query_dispatcher(),
+            &self.bodies,
+            &self.colliders,
+            QueryFilter::default(),
+        );
+        let movement = controller.move_shape(
+            dt_seconds.clamp(1.0 / 240.0, 1.0 / 30.0),
+            &query_pipeline,
+            &shape,
+            &character_position,
+            Vector::new(
+                desired_translation.x,
+                desired_translation.y,
+                desired_translation.z,
+            ),
+            |_| {},
+        );
+
+        Some(CharacterMove {
+            translation: glam::Vec3::new(
+                movement.translation.x,
+                movement.translation.y,
+                movement.translation.z,
+            ),
+            grounded: movement.grounded,
+            sliding_down_slope: movement.is_sliding_down_slope,
+        })
+    }
+
     pub fn set_linear_velocity(&mut self, handle: RigidBodyHandle, velocity: glam::Vec3) -> bool {
         let Some(body) = self.bodies.get_mut(handle) else {
             return false;
@@ -234,6 +307,33 @@ mod tests {
         let end = world.pose(ball).unwrap().translation.y;
         assert!(end < start);
         assert!(end.is_finite());
+    }
+
+    #[test]
+    fn capsule_controller_slides_to_a_stop_at_a_wall() {
+        let mut world = PhysicsWorld::new();
+        world.add_static_box(
+            glam::Vec3::new(0.0, -0.1, 0.0),
+            glam::Vec3::new(5.0, 0.1, 5.0),
+            0.8,
+        );
+        world.add_static_box(
+            glam::Vec3::new(1.0, 1.0, 0.0),
+            glam::Vec3::new(0.1, 1.0, 1.0),
+            0.8,
+        );
+        world.step(1.0 / 90.0);
+
+        let moved = world.move_player_capsule(
+            glam::Vec3::new(0.0, 0.8, 0.0),
+            0.2,
+            0.6,
+            glam::Vec3::new(2.0, 0.0, 0.0),
+            1.0 / 90.0,
+        ).unwrap();
+
+        assert!(moved.translation.x < 2.0);
+        assert!(moved.translation.x >= 0.0);
     }
 
     #[test]
