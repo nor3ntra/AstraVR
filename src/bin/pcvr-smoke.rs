@@ -26,7 +26,7 @@ mod app {
     use astravr::interaction::{GrabState, Grabbable, RigidPose};
     use astravr::locomotion::{step_climbing, ClimbAnchors};
     use astravr::physics::PhysicsWorld;
-    use glam::{Quat, Vec3};
+    use glam::{Mat4, Quat, Vec3, Vec4};
     use std::{error::Error, ffi::CStr, ptr, time::{Duration, Instant}};
 
     const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
@@ -56,6 +56,7 @@ mod app {
         buffer: vk::Buffer,
         memory: vk::DeviceMemory,
         vertex_count: u32,
+        cpu_vertices: Vec<GpuVertex>,
     }
 
     pub fn run() -> Result<(), Box<dyn Error>> {
@@ -1047,14 +1048,30 @@ mod app {
                 );
                 last_input_log = Instant::now();
             }
+            // Use each eye's actual OpenXR pose and asymmetric FOV. The CPU pre-transform
+            // is intentionally a bring-up path until a uniform-buffer/push-constant scene pipeline lands.
+            let preview_model = Mat4::from_translation(Vec3::new(0.0, 1.0, -2.0));
+            let left_view_projection = eye_view_projection(
+                located_views[0].pose,
+                located_views[0].fov,
+                player_offset,
+            );
+            let right_view_projection = eye_view_projection(
+                located_views[1].pose,
+                located_views[1].fov,
+                player_offset,
+            );
+
             // Distinct per-eye palettes make stereo routing and eye ordering easy to inspect.
             unsafe {
                 render_eye(
-                    &vk_device, queue, render_pass, graphics_pipeline, &gpu_mesh, command_buffer, &mut left,
+                    &vk_device, queue, render_pass, graphics_pipeline, &gpu_mesh,
+                    left_view_projection * preview_model, command_buffer, &mut left,
                     [0.035, 0.025, 0.095, 1.0], [0.10, 0.78, 0.96, 1.0],
                 )?;
                 render_eye(
-                    &vk_device, queue, render_pass, graphics_pipeline, &gpu_mesh, command_buffer, &mut right,
+                    &vk_device, queue, render_pass, graphics_pipeline, &gpu_mesh,
+                    right_view_projection * preview_model, command_buffer, &mut right,
                     [0.015, 0.075, 0.085, 1.0], [0.98, 0.56, 0.12, 1.0],
                 )?;
             }
@@ -1153,6 +1170,50 @@ mod app {
         }
         println!("AstraVR exited cleanly.");
         Ok(())
+    }
+
+    fn eye_view_projection(
+        pose: xr::Posef,
+        fov: xr::Fovf,
+        player_offset: Vec3,
+    ) -> Mat4 {
+        let camera_position = Vec3::new(
+            pose.position.x,
+            pose.position.y,
+            pose.position.z,
+        ) + player_offset;
+        let camera_rotation = Quat::from_xyzw(
+            pose.orientation.x,
+            pose.orientation.y,
+            pose.orientation.z,
+            pose.orientation.w,
+        ).normalize();
+        let world_from_view = Mat4::from_rotation_translation(camera_rotation, camera_position);
+        let view = world_from_view.inverse();
+
+        let left = fov.angle_left.tan();
+        let right = fov.angle_right.tan();
+        let down = fov.angle_down.tan();
+        let up = fov.angle_up.tan();
+        let width = (right - left).max(1.0e-4);
+        let height = (up - down).max(1.0e-4);
+        let near = 0.05_f32;
+        let far = 100.0_f32;
+
+        // Vulkan clip-space depth is [0, 1] and the Y axis is flipped for image-space rows.
+        let projection = Mat4::from_cols(
+            Vec4::new(2.0 / width, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, -2.0 / height, 0.0, 0.0),
+            Vec4::new(
+                (right + left) / width,
+                -(up + down) / height,
+                far / (near - far),
+                -1.0,
+            ),
+            Vec4::new(0.0, 0.0, (near * far) / (near - far), 0.0),
+        );
+
+        projection * view
     }
 
     fn create_eye_swapchain(
@@ -1292,6 +1353,7 @@ mod app {
         render_pass: vk::RenderPass,
         graphics_pipeline: vk::Pipeline,
         gpu_mesh: &GpuMesh,
+        model_view_projection: Mat4,
         command_buffer: vk::CommandBuffer,
         eye: &mut EyeSwapchain,
         background: [f32; 4],
@@ -1402,6 +1464,34 @@ mod app {
             &[vk::ClearRect { rect: marker, base_array_layer: 0, layer_count: 1 }],
         );
 
+        let byte_size = (gpu_mesh.cpu_vertices.len() * std::mem::size_of::<GpuVertex>()) as u64;
+        let mapped = device.map_memory(
+            gpu_mesh.memory,
+            0,
+            byte_size,
+            vk::MemoryMapFlags::empty(),
+        )?;
+        let destination = mapped as *mut GpuVertex;
+        for (index, vertex) in gpu_mesh.cpu_vertices.iter().enumerate() {
+            let local = Vec4::new(
+                vertex.position[0],
+                vertex.position[1],
+                vertex.position[2],
+                1.0,
+            );
+            let clip = model_view_projection * local;
+            let position = if clip.w.is_finite() && clip.w > 1.0e-5 {
+                [clip.x / clip.w, clip.y / clip.w, clip.z / clip.w]
+            } else {
+                [2.0, 2.0, 2.0]
+            };
+            destination.add(index).write(GpuVertex {
+                position,
+                color: vertex.color,
+            });
+        }
+        device.unmap_memory(gpu_mesh.memory);
+
         let viewport = vk::Viewport {
             x: 0.0,
             y: 0.0,
@@ -1465,9 +1555,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     fn build_preview_vertices(asset: Option<&FbxAsset>) -> Vec<GpuVertex> {
         let Some(mesh) = asset.and_then(|asset| asset.meshes.first()) else {
             return vec![
-                GpuVertex { position: [-0.62, -0.55, 0.50], color: [0.10, 0.88, 0.98] },
-                GpuVertex { position: [0.62, -0.55, 0.50], color: [0.98, 0.48, 0.18] },
-                GpuVertex { position: [0.0, 0.62, 0.50], color: [0.28, 0.90, 0.42] },
+                GpuVertex { position: [-0.62, -0.55, 0.0], color: [0.10, 0.88, 0.98] },
+                GpuVertex { position: [0.62, -0.55, 0.0], color: [0.98, 0.48, 0.18] },
+                GpuVertex { position: [0.0, 0.62, 0.0], color: [0.28, 0.90, 0.42] },
             ];
         };
 
@@ -1494,7 +1584,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             let light = (0.35 + 0.65 * normal.dot(Vec3::new(-0.3, 0.8, 0.5).normalize()).abs())
                 .clamp(0.25, 1.0);
             output.push(GpuVertex {
-                position: [point.x, point.y, (0.5 + point.z * 0.12).clamp(0.05, 0.95)],
+                position: [point.x, point.y, point.z],
                 color: [
                     (0.62 * light).clamp(0.0, 1.0),
                     (0.72 * light).clamp(0.0, 1.0),
@@ -1559,6 +1649,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             buffer,
             memory,
             vertex_count: vertices.len() as u32,
+            cpu_vertices: vertices,
         })
     }
 
