@@ -18,6 +18,7 @@ mod app {
         Device, Entry as VulkanEntry, Instance as VulkanInstance,
     };
     use openxr as xr;
+    use astravr::hand::FingerHand;
     use std::{error::Error, ffi::CStr, time::{Duration, Instant}};
 
     const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
@@ -45,6 +46,7 @@ mod app {
 
         let mut enabled = xr::ExtensionSet::default();
         enabled.khr_vulkan_enable2 = true;
+        enabled.ext_hand_tracking = available.ext_hand_tracking;
         let xr_instance = xr_entry.create_instance(
             &xr::ApplicationInfo {
                 application_name: "AstraVR",
@@ -162,6 +164,17 @@ mod app {
                     queue_index: 0,
                 },
             )?
+        };
+
+        let hand_trackers = if available.ext_hand_tracking {
+            println!("XR_EXT_hand_tracking available; creating left/right hand trackers.");
+            Some((
+                session.create_hand_tracker(xr::Hand::LEFT)?,
+                session.create_hand_tracker(xr::Hand::RIGHT)?,
+            ))
+        } else {
+            println!("XR_EXT_hand_tracking unavailable; using controller grip inputs.");
+            None
         };
 
         // Standardized OpenXR actions keep controller input independent of a specific headset.
@@ -313,6 +326,8 @@ mod app {
         let mut events = xr::EventDataBuffer::new();
         let mut session_running = false;
         let mut last_input_log = Instant::now();
+        let mut left_fingers = FingerHand::default();
+        let mut right_fingers = FingerHand::default();
         'main: loop {
             while let Some(event) = xr_instance.poll_event(&mut events)? {
                 match event {
@@ -368,18 +383,48 @@ mod app {
             let left_stick_state = left_stick.state(&session, xr::Path::NULL)?;
             let right_stick_state = right_stick.state(&session, xr::Path::NULL)?;
 
+            let (left_hand_joints, right_hand_joints) = if let Some((left_tracker, right_tracker)) = &hand_trackers {
+                (
+                    space.locate_hand_joints(left_tracker, frame_state.predicted_display_time)?,
+                    space.locate_hand_joints(right_tracker, frame_state.predicted_display_time)?,
+                )
+            } else {
+                (None, None)
+            };
+
+            let left_pinch = pinch_grip(left_hand_joints.as_ref());
+            let right_pinch = pinch_grip(right_hand_joints.as_ref());
+            let left_grip_value = if left_grip_state.is_active {
+                left_grip_state.current_state
+            } else {
+                left_pinch.unwrap_or(0.0)
+            };
+            let right_grip_value = if right_grip_state.is_active {
+                right_grip_state.current_state
+            } else {
+                right_pinch.unwrap_or(0.0)
+            };
+            left_fingers.set_grip_target(left_grip_value);
+            right_fingers.set_grip_target(right_grip_value);
+            left_fingers.step(1.0 / 90.0);
+            right_fingers.step(1.0 / 90.0);
+
             if last_input_log.elapsed() >= Duration::from_secs(2) {
                 let left_pos = left_hand_location.pose.position;
                 let right_pos = right_hand_location.pose.position;
                 println!(
-                    "Input | L active={} grip={:.2} stick=({:.2},{:.2}) pos=({:.2},{:.2},{:.2}) | R active={} grip={:.2} stick=({:.2},{:.2}) pos=({:.2},{:.2},{:.2})",
+                    "Input | L active={} hand-tracked={} grip={:.2} fingers={:.2} stick=({:.2},{:.2}) pos=({:.2},{:.2},{:.2}) | R active={} hand-tracked={} grip={:.2} fingers={:.2} stick=({:.2},{:.2}) pos=({:.2},{:.2},{:.2})",
                     left_pose_active,
-                    if left_grip_state.is_active { left_grip_state.current_state } else { 0.0 },
+                    left_hand_joints.is_some(),
+                    left_grip_value,
+                    finger_closure(&left_fingers),
                     if left_stick_state.is_active { left_stick_state.current_state.x } else { 0.0 },
                     if left_stick_state.is_active { left_stick_state.current_state.y } else { 0.0 },
                     left_pos.x, left_pos.y, left_pos.z,
                     right_pose_active,
-                    if right_grip_state.is_active { right_grip_state.current_state } else { 0.0 },
+                    right_hand_joints.is_some(),
+                    right_grip_value,
+                    finger_closure(&right_fingers),
                     if right_stick_state.is_active { right_stick_state.current_state.x } else { 0.0 },
                     if right_stick_state.is_active { right_stick_state.current_state.y } else { 0.0 },
                     right_pos.x, right_pos.y, right_pos.z
@@ -457,6 +502,7 @@ mod app {
             session,
             frame_waiter,
             frame_stream,
+            hand_trackers,
             xr_instance,
         ));
 
@@ -648,6 +694,23 @@ mod app {
         device.queue_wait_idle(queue)?;
         eye.handle.release_image()?;
         Ok(())
+    }
+
+    fn pinch_grip(joints: Option<&xr::HandJointLocations>) -> Option<f32> {
+        let joints = joints?;
+        let thumb = joints[xr::HandJoint::THUMB_TIP as usize].pose.position;
+        let index = joints[xr::HandJoint::INDEX_TIP as usize].pose.position;
+        let dx = thumb.x - index.x;
+        let dy = thumb.y - index.y;
+        let dz = thumb.z - index.z;
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+        Some((1.0 - distance / 0.085).clamp(0.0, 1.0))
+    }
+
+    fn finger_closure(hand: &FingerHand) -> f32 {
+        let angles = hand.angles();
+        let total: f32 = angles.iter().flatten().sum();
+        total / (astravr::hand::FINGER_COUNT * astravr::hand::JOINTS_PER_FINGER) as f32
     }
 
     fn other_error(message: &str) -> Box<dyn Error> {
