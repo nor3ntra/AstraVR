@@ -23,6 +23,7 @@ mod app {
     use astravr::avatar::{solve_full_body, FullBodyLengths, FullBodyTargets};
     use astravr::retarget::map_avatar;
     use astravr::hand::FingerHand;
+    use astravr::fsr::FsrRuntime;
     use astravr::interaction::{GrabState, Grabbable, RigidPose};
     use astravr::locomotion::{step_climbing, ClimbAnchors};
     use astravr::physics::PhysicsWorld;
@@ -261,6 +262,33 @@ mod app {
             )
         };
         let queue = unsafe { vk_device.get_device_queue(queue_family_index, 0) };
+
+        let fsr_runtime = if selected_vk_version >= xr::Version::new(1, 2, 0) {
+            match FsrRuntime::probe(
+                vk_device.handle(),
+                physical_device,
+                vk_entry.static_fn().get_device_proc_addr,
+            ) {
+                Ok(runtime) => {
+                    println!(
+                        "AMD FSR SDK providers: {:?}; FSR4 provider available={}.",
+                        runtime.available_versions,
+                        runtime.fsr4_provider_available
+                    );
+                    if runtime.fsr4_provider_available {
+                        println!("FSR4 provider detected; upscaler context/dispatch is not active until the temporal render pipeline is integrated.");
+                    }
+                    Some(runtime)
+                }
+                Err(error) => {
+                    eprintln!("FSR SDK unavailable; native-resolution Vulkan rendering remains enabled: {error}");
+                    None
+                }
+            }
+        } else {
+            eprintln!("Vulkan 1.2 unavailable; AMD FSR SDK upscaling is disabled.");
+            None
+        };
 
         let memory_properties = unsafe {
             vk_instance.get_physical_device_memory_properties(physical_device)
@@ -1147,6 +1175,7 @@ mod app {
             prop_grabbable,
             avatar_asset,
             avatar_retarget,
+            fsr_runtime,
             xr_instance,
         ));
 
