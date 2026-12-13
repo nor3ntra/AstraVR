@@ -21,6 +21,7 @@ mod app {
     use xr::sys::Handle as _;
     use astravr::asset::load_fbx;
     use astravr::avatar::{solve_full_body, FullBodyLengths, FullBodyTargets};
+    use astravr::retarget::map_avatar;
     use astravr::hand::FingerHand;
     use astravr::interaction::{GrabState, Grabbable, RigidPose};
     use astravr::locomotion::{step_climbing, ClimbAnchors};
@@ -53,6 +54,11 @@ mod app {
             None
         };
 
+        let avatar_retarget = avatar_asset.as_ref().map(map_avatar);
+        let avatar_bind_lengths = avatar_asset.as_ref().and_then(|asset| {
+            avatar_retarget.as_ref().and_then(|map| map.bind_pose_lengths(asset))
+        });
+
         if let Some(asset) = avatar_asset.as_ref() {
             println!(
                 "Avatar FBX loaded into runtime buffers: {} nodes, {} skeleton nodes, {} meshes.",
@@ -62,6 +68,18 @@ mod app {
             );
             let bone_count = asset.skeleton.iter().filter(|node| node.is_bone).count();
             println!("  bones={bone_count}");
+            if let Some(map) = avatar_retarget.as_ref() {
+                println!("  humanoid_bones_mapped={}", map.mapped_bone_count());
+                for warning in &map.warnings {
+                    eprintln!("  rig mapping: {warning}");
+                }
+            }
+            if let Some(lengths) = avatar_bind_lengths {
+                println!(
+                    "  bind-pose lengths: upper/lower arm={:.3}/{:.3}m upper/lower leg={:.3}/{:.3}m",
+                    lengths.upper_arm, lengths.lower_arm, lengths.upper_leg, lengths.lower_leg
+                );
+            }
             for mesh in &asset.meshes {
                 let morph_count = mesh.morph_targets.len();
                 let influenced_vertices = mesh.skin_weights.iter()
@@ -750,22 +768,31 @@ mod app {
                         tracked_pelvis + Vec3::new(0.14, -0.38, 0.18),
                     ],
                 },
-                FullBodyLengths {
+                avatar_bind_lengths.unwrap_or(FullBodyLengths {
                     upper_arm: 0.31,
                     lower_arm: 0.29,
                     upper_leg: 0.46,
                     lower_leg: 0.44,
                     shoulder_width: 0.38,
                     hip_width: 0.26,
-                },
+                }),
             );
+            let retargeted_joints = match (
+                avatar_asset.as_ref(),
+                avatar_retarget.as_ref(),
+                full_body_pose,
+            ) {
+                (Some(asset), Some(map), Some(pose)) => map.retarget_pose(pose, asset),
+                _ => Vec::new(),
+            };
 
             if last_input_log.elapsed() >= Duration::from_secs(2) {
                 match (&body_frame, &full_body_pose) {
                     (Some(frame), Some(pose)) => println!(
-                        "Body tracking confidence={:.2} full_body={} IK=valid knees=({:.2},{:.2})",
+                        "Body tracking confidence={:.2} full_body={} IK=valid avatar_targets={} knees=({:.2},{:.2})",
                         frame.confidence,
                         frame.full_body,
+                        retargeted_joints.len(),
                         pose.knees[0].y,
                         pose.knees[1].y
                     ),
@@ -1011,6 +1038,7 @@ mod app {
             physics_world,
             prop_grabbable,
             avatar_asset,
+            avatar_retarget,
             xr_instance,
         ));
 
