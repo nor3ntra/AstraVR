@@ -6,3 +6,5 @@ pub mod physics;
 pub mod hand;
 #[cfg(all(windows, feature = "pcvr-runtime"))]
 pub mod asset;
+#[cfg(all(windows, feature = "pcvr-runtime"))]
+pub mod retarget;
