@@ -2,6 +2,7 @@ name: Rust CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 jobs:
   test:
     runs-on: windows-latest
@@ -14,3 +15,13 @@ jobs:
         run: cargo test --features pcvr-runtime --lib
       - name: Check PCVR runtime and Vulkan smoke app
         run: cargo check --features pcvr-runtime --bin pcvr-smoke
+      - name: Build Windows x64 PCVR executable
+        run: cargo build --release --features pcvr-runtime --bin pcvr-smoke
+      - name: Upload Windows x64 smoke executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: astravr-pcvr-win64
+          if-no-files-found: error
+          path: |
+            target/release/pcvr-smoke.exe
+            README.md
