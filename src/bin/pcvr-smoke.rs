@@ -225,10 +225,10 @@ mod app {
             width: view_configs[1].recommended_image_rect_width,
             height: view_configs[1].recommended_image_rect_height,
         };
-        let left = create_eye_swapchain(
+        let mut left = create_eye_swapchain(
             &session, &vk_device, render_pass, color_format, left_extent,
         )?;
-        let right = create_eye_swapchain(
+        let mut right = create_eye_swapchain(
             &session, &vk_device, render_pass, color_format, right_extent,
         )?;
 
@@ -305,11 +305,11 @@ mod app {
             // Distinct per-eye palettes make stereo routing and eye ordering easy to inspect.
             unsafe {
                 render_eye(
-                    &vk_device, queue, render_pass, command_buffer, &left,
+                    &vk_device, queue, render_pass, command_buffer, &mut left,
                     [0.035, 0.025, 0.095, 1.0], [0.10, 0.78, 0.96, 1.0],
                 )?;
                 render_eye(
-                    &vk_device, queue, render_pass, command_buffer, &right,
+                    &vk_device, queue, render_pass, command_buffer, &mut right,
                     [0.015, 0.075, 0.085, 1.0], [0.98, 0.56, 0.12, 1.0],
                 )?;
             }
@@ -447,7 +447,7 @@ mod app {
         queue: vk::Queue,
         render_pass: vk::RenderPass,
         command_buffer: vk::CommandBuffer,
-        eye: &EyeSwapchain,
+        eye: &mut EyeSwapchain,
         background: [f32; 4],
         accent: [f32; 4],
     ) -> Result<(), Box<dyn Error>> {
