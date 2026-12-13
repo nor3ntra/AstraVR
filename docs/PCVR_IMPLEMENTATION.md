@@ -12,6 +12,10 @@ Use the official AMD FSR SDK's Vulkan loader/effect DLL integration. AMD's curre
 
 FSR 4 is temporal upscaling, not a replacement for correct VR stereo rendering or headset reprojection. Validate image stability and latency at the headset's target refresh rate before enabling it by default.
 
+## OpenXR/Vulkan smoke application
+
+The first bring-up milestone is implemented in src/bin/pcvr-smoke.rs. It creates an OpenXR HMD session, negotiates the runtime-selected Vulkan physical device using XR_KHR_vulkan_enable2, creates a separate swapchain for each eye, and submits a stereo projection layer. The diagnostic plate is composed from Vulkan render-pass clear rectangles with deliberately different left/right colors. The frame loop currently serializes GPU work with queue_wait_idle; it is a correctness-oriented bring-up path, not a performance renderer. Build/run with cargo run --features pcvr-runtime --bin pcvr-smoke on Windows.
+
 ## Renderer milestones
 
 1. OpenXR instance/system/session and Vulkan binding; enumerate extensions and physical-device requirements; create per-view swapchains.
