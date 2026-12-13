@@ -3,3 +3,4 @@ pub mod avatar; pub mod interaction; pub mod locomotion; pub mod render; pub mod
 pub use glam::{Quat,Vec2,Vec3};
 #[cfg(all(windows, feature = "pcvr-runtime"))]
 pub mod physics;
+pub mod hand;
