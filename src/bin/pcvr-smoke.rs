@@ -591,10 +591,10 @@ mod app {
                 located_views[0].pose.orientation.w,
             ).normalize();
             let forward = (head_orientation * Vec3::NEG_Z).with_y(0.0).normalize_or_zero();
-            let right = forward.cross(Vec3::Y).normalize_or_zero();
+            let move_right = forward.cross(Vec3::Y).normalize_or_zero();
             let stick_x = if left_stick_state.is_active { left_stick_state.current_state.x } else { 0.0 };
             let stick_y = if left_stick_state.is_active { left_stick_state.current_state.y } else { 0.0 };
-            let mut desired_move = (right * stick_x + forward * stick_y).clamp_length_max(1.0)
+            let mut desired_move = (move_right * stick_x + forward * stick_y).clamp_length_max(1.0)
                 * (1.8 * frame_dt);
 
             if !player_vertical_velocity.is_finite() {
