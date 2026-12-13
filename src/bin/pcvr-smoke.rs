@@ -19,12 +19,13 @@ mod app {
     };
     use openxr as xr;
     use astravr::asset::inspect_fbx;
+    use astravr::avatar::{solve_full_body, FullBodyLengths, FullBodyTargets};
     use astravr::hand::FingerHand;
     use astravr::interaction::{GrabState, Grabbable, RigidPose};
     use astravr::locomotion::{step_climbing, ClimbAnchors};
     use astravr::physics::PhysicsWorld;
     use glam::{Quat, Vec3};
-    use std::{error::Error, ffi::CStr, time::{Duration, Instant}};
+    use std::{error::Error, ffi::CStr, ptr, time::{Duration, Instant}};
 
     const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
 
@@ -565,13 +566,13 @@ mod app {
                 frame_state.predicted_display_time,
                 &space,
             )?;
-            let body_frame = body_tracking
-                .as_ref()
-                .and_then(|tracker| tracker.locate(&space, frame_state.predicted_display_time));
             if located_views.len() != 2 {
                 frame_stream.end(frame_state.predicted_display_time, blend_mode, &[])?;
                 continue;
             }
+            let body_frame = body_tracking
+                .as_ref()
+                .and_then(|tracker| tracker.locate(&space, frame_state.predicted_display_time));
 
             session.sync_actions(&[(&action_set).into()])?;
             let left_pose_active = left_hand_pose.is_active(&session, xr::Path::NULL)?;
