@@ -130,7 +130,8 @@ mod app {
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family_index)
             .queue_priorities(&queue_priority);
-        let device_info = vk::DeviceCreateInfo::default().queue_create_infos(&[queue_info]);
+        let queue_infos = [queue_info];
+        let device_info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_infos);
 
         let raw_vk_device = unsafe {
             xr_instance
@@ -328,28 +329,29 @@ mod app {
                     height: right_extent.height as i32,
                 },
             };
+            let projection_views = [
+                xr::CompositionLayerProjectionView::new()
+                    .pose(located_views[0].pose)
+                    .fov(located_views[0].fov)
+                    .sub_image(
+                        xr::SwapchainSubImage::new()
+                            .swapchain(&left.handle)
+                            .image_array_index(0)
+                            .image_rect(left_rect),
+                    ),
+                xr::CompositionLayerProjectionView::new()
+                    .pose(located_views[1].pose)
+                    .fov(located_views[1].fov)
+                    .sub_image(
+                        xr::SwapchainSubImage::new()
+                            .swapchain(&right.handle)
+                            .image_array_index(0)
+                            .image_rect(right_rect),
+                    ),
+            ];
             let projection = xr::CompositionLayerProjection::new()
                 .space(&space)
-                .views(&[
-                    xr::CompositionLayerProjectionView::new()
-                        .pose(located_views[0].pose)
-                        .fov(located_views[0].fov)
-                        .sub_image(
-                            xr::SwapchainSubImage::new()
-                                .swapchain(&left.handle)
-                                .image_array_index(0)
-                                .image_rect(left_rect),
-                        ),
-                    xr::CompositionLayerProjectionView::new()
-                        .pose(located_views[1].pose)
-                        .fov(located_views[1].fov)
-                        .sub_image(
-                            xr::SwapchainSubImage::new()
-                                .swapchain(&right.handle)
-                                .image_array_index(0)
-                                .image_rect(right_rect),
-                        ),
-                ]);
+                .views(&projection_views);
             frame_stream.end(
                 frame_state.predicted_display_time,
                 blend_mode,
