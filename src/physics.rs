@@ -3,7 +3,7 @@
 use rapier3d::{
     control::{CharacterLength, KinematicCharacterController},
     prelude::{
-        BroadPhase, Capsule, CCDSolver, ColliderBuilder, ColliderSet, ImpulseJointSet,
+        BroadPhaseBvh, Capsule, CCDSolver, ColliderBuilder, ColliderSet, ImpulseJointSet,
         IntegrationParameters, IslandManager, Isometry, MultibodyJointSet, NarrowPhase,
         PhysicsPipeline, Point, QueryFilter, Real, RigidBodyBuilder, RigidBodyHandle,
         RigidBodySet, Vector,
@@ -31,7 +31,7 @@ pub struct PhysicsWorld {
     gravity: Vector<Real>,
     integration: IntegrationParameters,
     islands: IslandManager,
-    broad_phase: BroadPhase,
+    broad_phase: BroadPhaseBvh,
     narrow_phase: NarrowPhase,
     bodies: RigidBodySet,
     colliders: ColliderSet,
@@ -56,7 +56,7 @@ impl PhysicsWorld {
             gravity: Vector::new(0.0, -9.81, 0.0),
             integration,
             islands: IslandManager::new(),
-            broad_phase: BroadPhase::new(),
+            broad_phase: BroadPhaseBvh::new(),
             narrow_phase: NarrowPhase::new(),
             bodies: RigidBodySet::new(),
             colliders: ColliderSet::new(),
@@ -159,7 +159,6 @@ impl PhysicsWorld {
             &mut self.impulse_joints,
             &mut self.multibody_joints,
             &mut self.ccd_solver,
-            None,
             &(),
             &(),
         );
@@ -190,7 +189,7 @@ impl PhysicsWorld {
         let shape = Capsule::new_y(half_height, radius);
         let character_position = Isometry::translation(position.x, position.y, position.z);
         let controller = KinematicCharacterController {
-            up: Vector::y(),
+            up: Vector::y_axis(),
             offset: CharacterLength::Absolute(0.015),
             slide: true,
             max_slope_climb_angle: 50.0_f32.to_radians(),
