@@ -1,0 +1,21 @@
+[package]
+name = "astravr"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Experimental Rust VR player-controller and rendering foundation"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+glam = { version = "0.29", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+approx = "0.5"
+
+[features]
+default = []
+vulkan = []
