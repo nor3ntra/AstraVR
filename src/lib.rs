@@ -4,3 +4,5 @@ pub use glam::{Quat,Vec2,Vec3};
 #[cfg(all(windows, feature = "pcvr-runtime"))]
 pub mod physics;
 pub mod hand;
+#[cfg(all(windows, feature = "pcvr-runtime"))]
+pub mod asset;
