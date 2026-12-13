@@ -8,3 +8,5 @@ pub mod hand;
 pub mod asset;
 #[cfg(all(windows, feature = "pcvr-runtime"))]
 pub mod retarget;
+#[cfg(all(windows, feature = "pcvr-runtime"))]
+pub mod fsr;
