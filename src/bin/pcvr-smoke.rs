@@ -18,7 +18,6 @@ mod app {
         Device, Entry as VulkanEntry, Instance as VulkanInstance,
     };
     use openxr as xr;
-    use xr::sys::Handle as XrHandle;
     use xr::sys::Handle as _;
     use astravr::asset::load_fbx;
     use astravr::avatar::{solve_full_body, FullBodyLengths, FullBodyTargets};
@@ -718,7 +717,7 @@ mod app {
             let tracked_chest = tracked_joint(5).unwrap_or(head_position - Vec3::Y * 0.24);
             let tracked_head = tracked_joint(7).unwrap_or(head_position);
             let tracked_left_hand = tracked_joint(19).unwrap_or(left_hand_stage);
-            let tracked_right_hand = tracked_joint(45).unwrap_or(right_hand_stage);
+            let tracked_right_hand = tracked_joint(44).unwrap_or(right_hand_stage);
             let tracked_left_elbow = tracked_joint(11).unwrap_or(
                 (tracked_chest + tracked_left_hand) * 0.5 + Vec3::new(0.0, 0.0, 0.12)
             );
