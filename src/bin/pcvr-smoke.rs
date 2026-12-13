@@ -21,7 +21,7 @@ mod app {
     use xr::sys::Handle as _;
     use astravr::asset::{load_fbx, FbxAsset};
     use astravr::avatar::{solve_full_body, FullBodyLengths, FullBodyTargets};
-    use astravr::retarget::map_avatar;
+    use astravr::retarget::{map_avatar, skin_mesh_positions, RetargetedJoint};
     use astravr::hand::{FingerHand, FINGER_COUNT, JOINTS_PER_FINGER};
     use astravr::fsr::FsrRuntime;
     use astravr::interaction::{GrabState, Grabbable, RigidPose};
@@ -866,7 +866,7 @@ mod app {
             let tracked_chest = tracked_joint(5).unwrap_or(head_position - Vec3::Y * 0.24);
             let tracked_head = tracked_joint(7).unwrap_or(head_position);
             let tracked_left_hand = tracked_joint(19).unwrap_or(left_hand_stage);
-            let tracked_right_hand = tracked_joint(44).unwrap_or(right_hand_stage);
+            let tracked_right_hand = tracked_joint(45).unwrap_or(right_hand_stage);
             let tracked_left_elbow = tracked_joint(11).unwrap_or(
                 (tracked_chest + tracked_left_hand) * 0.5 + Vec3::new(0.0, 0.0, 0.12)
             );
@@ -915,6 +915,20 @@ mod app {
             ) {
                 (Some(asset), Some(map), Some(pose)) => map.retarget_pose(pose, asset),
                 _ => Vec::new(),
+            };
+
+            // A loaded humanoid is skinned from live IK joint targets into stage space.
+            // The no-avatar path retains a camera-facing diagnostic triangle.
+            let frame_vertices = match avatar_asset.as_ref() {
+                Some(asset) if !retargeted_joints.is_empty() => {
+                    build_skinned_preview_vertices(asset, &retargeted_joints)
+                }
+                _ => gpu_mesh.cpu_vertices.clone(),
+            };
+            let frame_vertices = if frame_vertices.len() == gpu_mesh.vertex_count as usize {
+                frame_vertices
+            } else {
+                gpu_mesh.cpu_vertices.clone()
             };
 
             if last_input_log.elapsed() >= Duration::from_secs(2) {
@@ -1109,9 +1123,13 @@ mod app {
                 );
                 last_input_log = Instant::now();
             }
-            // Use each eye's actual OpenXR pose and asymmetric FOV. The CPU pre-transform
-            // is intentionally a bring-up path until a uniform-buffer/push-constant scene pipeline lands.
-            let preview_model = Mat4::from_translation(Vec3::new(0.0, 1.0, -2.0));
+            // Use each eye's actual OpenXR pose and asymmetric FOV. Imported and skinned
+            // avatar positions are already in OpenXR local space; the fallback triangle is a HUD-like plate.
+            let preview_model = if avatar_asset.is_some() && !retargeted_joints.is_empty() {
+                Mat4::IDENTITY
+            } else {
+                Mat4::from_translation(Vec3::new(0.0, 1.0, -2.0))
+            };
             let left_view_projection = eye_view_projection(
                 located_views[0].pose,
                 located_views[0].fov,
@@ -1126,12 +1144,12 @@ mod app {
             // Distinct per-eye palettes make stereo routing and eye ordering easy to inspect.
             unsafe {
                 render_eye(
-                    &vk_device, queue, render_pass, graphics_pipeline, &gpu_mesh,
+                    &vk_device, queue, render_pass, graphics_pipeline, &gpu_mesh, &frame_vertices,
                     left_view_projection * preview_model, command_buffer, &mut left,
                     [0.035, 0.025, 0.095, 1.0], [0.10, 0.78, 0.96, 1.0],
                 )?;
                 render_eye(
-                    &vk_device, queue, render_pass, graphics_pipeline, &gpu_mesh,
+                    &vk_device, queue, render_pass, graphics_pipeline, &gpu_mesh, &frame_vertices,
                     right_view_projection * preview_model, command_buffer, &mut right,
                     [0.015, 0.075, 0.085, 1.0], [0.98, 0.56, 0.12, 1.0],
                 )?;
@@ -1415,6 +1433,7 @@ mod app {
         render_pass: vk::RenderPass,
         graphics_pipeline: vk::Pipeline,
         gpu_mesh: &GpuMesh,
+        frame_vertices: &[GpuVertex],
         model_view_projection: Mat4,
         command_buffer: vk::CommandBuffer,
         eye: &mut EyeSwapchain,
@@ -1526,7 +1545,10 @@ mod app {
             &[vk::ClearRect { rect: marker, base_array_layer: 0, layer_count: 1 }],
         );
 
-        let byte_size = (gpu_mesh.cpu_vertices.len() * std::mem::size_of::<GpuVertex>()) as u64;
+        if frame_vertices.len() != gpu_mesh.vertex_count as usize {
+            return Err(other_error("Per-frame skinned vertex count does not match the allocated Vulkan buffer."));
+        }
+        let byte_size = (frame_vertices.len() * std::mem::size_of::<GpuVertex>()) as u64;
         let mapped = device.map_memory(
             gpu_mesh.memory,
             0,
@@ -1534,7 +1556,7 @@ mod app {
             vk::MemoryMapFlags::empty(),
         )?;
         let destination = mapped as *mut GpuVertex;
-        for (index, vertex) in gpu_mesh.cpu_vertices.iter().enumerate() {
+        for (index, vertex) in frame_vertices.iter().enumerate() {
             let local = Vec4::new(
                 vertex.position[0],
                 vertex.position[1],
@@ -1615,6 +1637,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 "#;
 
     fn build_preview_vertices(asset: Option<&FbxAsset>) -> Vec<GpuVertex> {
+        const MAX_PREVIEW_VERTICES: usize = 1_000_000;
         let Some(asset) = asset else {
             return vec![
                 GpuVertex { position: [-0.62, -0.55, 0.0], color: [0.10, 0.88, 0.98] },
@@ -1623,36 +1646,29 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             ];
         };
 
-        const MAX_PREVIEW_VERTICES: usize = 999_999;
-        let source_vertices = asset.meshes
-            .iter()
-            .flat_map(|mesh| mesh.vertices.iter())
-            .take(MAX_PREVIEW_VERTICES)
-            .collect::<Vec<_>>();
-        let Some(first) = source_vertices.first() else {
+        let Some(first) = asset.meshes.iter().flat_map(|mesh| mesh.vertices.iter()).next() else {
             return build_preview_vertices(None);
         };
-
         let mut min = Vec3::from_array(first.position);
         let mut max = min;
-        for vertex in &source_vertices {
+        for vertex in asset.meshes.iter().flat_map(|mesh| mesh.vertices.iter()).take(MAX_PREVIEW_VERTICES) {
             let point = Vec3::from_array(vertex.position);
             min = min.min(point);
             max = max.max(point);
         }
 
         let center = (min + max) * 0.5;
-        let largest_extent = (max - min).max_element().max(0.001);
-        let scale = 1.35 / largest_extent;
-        let mut output = Vec::with_capacity(source_vertices.len());
-
-        for vertex in source_vertices {
+        let scale = 1.35 / (max - min).max_element().max(0.001);
+        let mut output = Vec::with_capacity(
+            asset.meshes.iter().map(|mesh| mesh.vertices.len()).sum::<usize>().min(MAX_PREVIEW_VERTICES)
+        );
+        for vertex in asset.meshes.iter().flat_map(|mesh| mesh.vertices.iter()).take(MAX_PREVIEW_VERTICES) {
             let point = (Vec3::from_array(vertex.position) - center) * scale;
             let normal = Vec3::from_array(vertex.normal).normalize_or_zero();
             let light = (0.35 + 0.65 * normal.dot(Vec3::new(-0.3, 0.8, 0.5).normalize()).abs())
                 .clamp(0.25, 1.0);
             output.push(GpuVertex {
-                position: [point.x, point.y, point.z],
+                position: point.to_array(),
                 color: [
                     (0.62 * light).clamp(0.0, 1.0),
                     (0.72 * light).clamp(0.0, 1.0),
@@ -1660,11 +1676,54 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
                 ],
             });
         }
-
         if output.is_empty() || output.len() % 3 != 0 {
             return build_preview_vertices(None);
         }
         output
+    }
+
+    fn build_skinned_preview_vertices(
+        asset: &FbxAsset,
+        retargeted_joints: &[RetargetedJoint],
+    ) -> Vec<GpuVertex> {
+        const MAX_PREVIEW_VERTICES: usize = 1_000_000;
+        let mut output = Vec::new();
+        let capacity = asset.meshes.iter()
+            .map(|mesh| mesh.vertices.len())
+            .sum::<usize>()
+            .min(MAX_PREVIEW_VERTICES);
+        output.reserve(capacity);
+
+        for (mesh_index, mesh) in asset.meshes.iter().enumerate() {
+            if output.len() >= MAX_PREVIEW_VERTICES {
+                break;
+            }
+            let Some(skinned_positions) = skin_mesh_positions(asset, mesh_index, retargeted_joints) else {
+                continue;
+            };
+            for (vertex, position) in mesh.vertices.iter().zip(skinned_positions) {
+                if output.len() >= MAX_PREVIEW_VERTICES {
+                    break;
+                }
+                let normal = Vec3::from_array(vertex.normal).normalize_or_zero();
+                let light = (0.35 + 0.65 * normal.dot(Vec3::new(-0.3, 0.8, 0.5).normalize()).abs())
+                    .clamp(0.25, 1.0);
+                output.push(GpuVertex {
+                    position: position.to_array(),
+                    color: [
+                        (0.62 * light).clamp(0.0, 1.0),
+                        (0.72 * light).clamp(0.0, 1.0),
+                        (0.88 * light).clamp(0.0, 1.0),
+                    ],
+                });
+            }
+        }
+
+        if output.is_empty() || output.len() % 3 != 0 {
+            build_preview_vertices(None)
+        } else {
+            output
+        }
     }
 
     unsafe fn create_preview_gpu_mesh(
