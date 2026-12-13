@@ -80,6 +80,7 @@ mod app {
         let mut enabled = xr::ExtensionSet::default();
         enabled.khr_vulkan_enable2 = true;
         enabled.ext_hand_tracking = available.ext_hand_tracking;
+        enabled.ext_eye_gaze_interaction = available.ext_eye_gaze_interaction;
         let xr_instance = xr_entry.create_instance(
             &xr::ApplicationInfo {
                 application_name: "AstraVR",
@@ -230,6 +231,27 @@ mod app {
         let right_stick = action_set.create_action::<xr::Vector2f>(
             "right_stick", "Right Stick", &[],
         )?;
+
+        // Gaze is optional: only create an action when the runtime advertises the extension.
+        let eye_gaze_pose = if available.ext_eye_gaze_interaction {
+            let action = action_set.create_action::<xr::Posef>(
+                "eye_gaze_pose", "Eye Gaze Pose", &[],
+            )?;
+            let profile = xr_instance.string_to_path(
+                "/interaction_profiles/ext/eye_gaze_interaction",
+            )?;
+            let gaze_path = xr_instance.string_to_path(
+                "/user/eyes_ext/input/gaze_ext/pose",
+            )?;
+            xr_instance.suggest_interaction_profile_bindings(
+                profile,
+                &[xr::Binding::new(&action, gaze_path)],
+            )?;
+            Some(action)
+        } else {
+            println!("Eye-gaze extension unavailable; using uniform gaze-independent rendering.");
+            None
+        };
 
         let left_grip_pose_path = xr_instance.string_to_path("/user/hand/left/input/grip/pose")?;
         let right_grip_pose_path = xr_instance.string_to_path("/user/hand/right/input/grip/pose")?;
@@ -448,6 +470,11 @@ mod app {
             &session, xr::Path::NULL, xr::Posef::IDENTITY,
         )?;
 
+        let eye_gaze_space = eye_gaze_pose
+            .as_ref()
+            .map(|action| action.create_space(&session, xr::Path::NULL, xr::Posef::IDENTITY))
+            .transpose()?;
+
         // Initial physical test room: floor, a low block and a climbable wall.
         // Scene meshes will be rendered by the next Vulkan scene-pipeline milestone.
         let mut physics_world = PhysicsWorld::new();
@@ -544,6 +571,10 @@ mod app {
             let right_hand_location = right_hand_space.locate(
                 &space, frame_state.predicted_display_time,
             )?;
+            let eye_gaze_location = eye_gaze_space
+                .as_ref()
+                .map(|gaze_space| gaze_space.locate(&space, frame_state.predicted_display_time))
+                .transpose()?;
             let left_grip_state = left_grip.state(&session, xr::Path::NULL)?;
             let right_grip_state = right_grip.state(&session, xr::Path::NULL)?;
             let left_stick_state = left_stick.state(&session, xr::Path::NULL)?;
@@ -742,6 +773,27 @@ mod app {
             let player_offset = player - spawn;
 
             if last_input_log.elapsed() >= Duration::from_secs(2) {
+                if let Some(gaze) = eye_gaze_location.as_ref() {
+                    let gaze_valid = gaze.location_flags.contains(
+                        xr::SpaceLocationFlags::POSITION_VALID
+                            | xr::SpaceLocationFlags::ORIENTATION_VALID,
+                    );
+                    if gaze_valid {
+                        let gaze_rotation = Quat::from_xyzw(
+                            gaze.pose.orientation.x,
+                            gaze.pose.orientation.y,
+                            gaze.pose.orientation.z,
+                            gaze.pose.orientation.w,
+                        ).normalize();
+                        let gaze_direction = gaze_rotation * Vec3::NEG_Z;
+                        println!(
+                            "Eye gaze valid: direction=({:.3},{:.3},{:.3})",
+                            gaze_direction.x, gaze_direction.y, gaze_direction.z
+                        );
+                    } else {
+                        println!("Eye gaze action exists but pose is not currently valid.");
+                    }
+                }
                 let left_pos = left_hand_location.pose.position;
                 let right_pos = right_hand_location.pose.position;
                 println!(
@@ -839,6 +891,8 @@ mod app {
             frame_waiter,
             frame_stream,
             hand_trackers,
+            eye_gaze_space,
+            eye_gaze_pose,
             physics_world,
             prop_grabbable,
             xr_instance,
