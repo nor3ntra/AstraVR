@@ -1,3 +1,5 @@
 #![forbid(unsafe_code)]
 pub mod avatar; pub mod interaction; pub mod locomotion; pub mod render; pub mod tracking;
 pub use glam::{Quat,Vec2,Vec3};
+#[cfg(all(windows, feature = "pcvr-runtime"))]
+pub mod physics;
