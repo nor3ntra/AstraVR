@@ -18,7 +18,7 @@ mod app {
         Device, Entry as VulkanEntry, Instance as VulkanInstance,
     };
     use openxr as xr;
-    use std::{error::Error, ffi::CStr, time::Duration};
+    use std::{error::Error, ffi::CStr, time::{Duration, Instant}};
 
     const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
 
@@ -164,6 +164,53 @@ mod app {
             )?
         };
 
+        // Standardized OpenXR actions keep controller input independent of a specific headset.
+        let action_set = xr_instance.create_action_set("gameplay", "Gameplay", 0)?;
+        let left_hand_pose = action_set.create_action::<xr::Posef>(
+            "left_hand_pose", "Left Hand Pose", &[],
+        )?;
+        let right_hand_pose = action_set.create_action::<xr::Posef>(
+            "right_hand_pose", "Right Hand Pose", &[],
+        )?;
+        let left_grip = action_set.create_action::<f32>(
+            "left_grip", "Left Grip", &[],
+        )?;
+        let right_grip = action_set.create_action::<f32>(
+            "right_grip", "Right Grip", &[],
+        )?;
+        let left_stick = action_set.create_action::<xr::Vector2f>(
+            "left_stick", "Left Stick", &[],
+        )?;
+        let right_stick = action_set.create_action::<xr::Vector2f>(
+            "right_stick", "Right Stick", &[],
+        )?;
+
+        let left_grip_pose_path = xr_instance.string_to_path("/user/hand/left/input/grip/pose")?;
+        let right_grip_pose_path = xr_instance.string_to_path("/user/hand/right/input/grip/pose")?;
+        let left_squeeze_path = xr_instance.string_to_path("/user/hand/left/input/squeeze/value")?;
+        let right_squeeze_path = xr_instance.string_to_path("/user/hand/right/input/squeeze/value")?;
+        let left_thumbstick_path = xr_instance.string_to_path("/user/hand/left/input/thumbstick")?;
+        let right_thumbstick_path = xr_instance.string_to_path("/user/hand/right/input/thumbstick")?;
+
+        for profile_name in [
+            "/interaction_profiles/oculus/touch_controller",
+            "/interaction_profiles/valve/index_controller",
+        ] {
+            let profile = xr_instance.string_to_path(profile_name)?;
+            xr_instance.suggest_interaction_profile_bindings(
+                profile,
+                &[
+                    xr::Binding::new(&left_hand_pose, left_grip_pose_path),
+                    xr::Binding::new(&right_hand_pose, right_grip_pose_path),
+                    xr::Binding::new(&left_grip, left_squeeze_path),
+                    xr::Binding::new(&right_grip, right_squeeze_path),
+                    xr::Binding::new(&left_stick, left_thumbstick_path),
+                    xr::Binding::new(&right_stick, right_thumbstick_path),
+                ],
+            )?;
+        }
+        session.attach_action_sets(&[&action_set])?;
+
         let view_configs = xr_instance.enumerate_view_configuration_views(system, VIEW_TYPE)?;
         if view_configs.len() != 2 {
             return Err(other_error(&format!(
@@ -255,9 +302,17 @@ mod app {
             xr::Posef::IDENTITY,
         )?;
 
+        let left_hand_space = left_hand_pose.create_space(
+            &session, xr::Path::NULL, xr::Posef::IDENTITY,
+        )?;
+        let right_hand_space = right_hand_pose.create_space(
+            &session, xr::Path::NULL, xr::Posef::IDENTITY,
+        )?;
+
         println!("AstraVR stereo test plate ready. Press Ctrl+C in this console to exit.");
         let mut events = xr::EventDataBuffer::new();
         let mut session_running = false;
+        let mut last_input_log = Instant::now();
         'main: loop {
             while let Some(event) = xr_instance.poll_event(&mut events)? {
                 match event {
@@ -298,6 +353,39 @@ mod app {
                 frame_state.predicted_display_time,
                 &space,
             )?;
+
+            session.sync_actions(&[(&action_set).into()])?;
+            let left_pose_active = left_hand_pose.is_active(&session, xr::Path::NULL)?;
+            let right_pose_active = right_hand_pose.is_active(&session, xr::Path::NULL)?;
+            let left_hand_location = left_hand_space.locate(
+                &space, frame_state.predicted_display_time,
+            )?;
+            let right_hand_location = right_hand_space.locate(
+                &space, frame_state.predicted_display_time,
+            )?;
+            let left_grip_state = left_grip.state(&session, xr::Path::NULL)?;
+            let right_grip_state = right_grip.state(&session, xr::Path::NULL)?;
+            let left_stick_state = left_stick.state(&session, xr::Path::NULL)?;
+            let right_stick_state = right_stick.state(&session, xr::Path::NULL)?;
+
+            if last_input_log.elapsed() >= Duration::from_secs(2) {
+                let left_pos = left_hand_location.pose.position;
+                let right_pos = right_hand_location.pose.position;
+                println!(
+                    "Input | L active={} grip={:.2} stick=({:.2},{:.2}) pos=({:.2},{:.2},{:.2}) | R active={} grip={:.2} stick=({:.2},{:.2}) pos=({:.2},{:.2},{:.2})",
+                    left_pose_active,
+                    if left_grip_state.is_active { left_grip_state.current_state } else { 0.0 },
+                    if left_stick_state.is_active { left_stick_state.current_state.x } else { 0.0 },
+                    if left_stick_state.is_active { left_stick_state.current_state.y } else { 0.0 },
+                    left_pos.x, left_pos.y, left_pos.z,
+                    right_pose_active,
+                    if right_grip_state.is_active { right_grip_state.current_state } else { 0.0 },
+                    if right_stick_state.is_active { right_stick_state.current_state.x } else { 0.0 },
+                    if right_stick_state.is_active { right_stick_state.current_state.y } else { 0.0 },
+                    right_pos.x, right_pos.y, right_pos.z
+                );
+                last_input_log = Instant::now();
+            }
             if located_views.len() != 2 {
                 frame_stream.end(frame_state.predicted_display_time, blend_mode, &[])?;
                 continue;
