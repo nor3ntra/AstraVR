@@ -180,7 +180,7 @@ mod app {
         ];
         let color_format = candidates
             .into_iter()
-            .find(|format| supported_formats.contains(&(format.as_raw() as i64)))
+            .find(|format| supported_formats.contains(&(format.as_raw() as u32)))
             .ok_or_else(|| other_error("The runtime exposes no supported 8-bit RGBA/BGRA swapchain format."))?;
 
         let attachment = vk::AttachmentDescription::default()
@@ -396,7 +396,7 @@ mod app {
             create_flags: xr::SwapchainCreateFlags::EMPTY,
             usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
                 | xr::SwapchainUsageFlags::SAMPLED,
-            format: format.as_raw() as i64,
+            format: format.as_raw() as u32,
             sample_count: 1,
             width: extent.width,
             height: extent.height,
