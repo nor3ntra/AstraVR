@@ -1,10 +1,13 @@
 //! Rapier-backed rigid-body world for generic interactable props and scene collision.
 
-use rapier3d::prelude::{
-    BroadPhaseBvh, Capsule, CharacterLength, ColliderBuilder, ColliderSet,
-    ImpulseJointSet, IntegrationParameters, IslandManager, MultibodyJointSet, NarrowPhase,
-    Isometry, KinematicCharacterController, PhysicsPipeline, QueryFilter, Real,
-    RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Vector,
+use rapier3d::{
+    control::{CharacterLength, KinematicCharacterController},
+    prelude::{
+        BroadPhase, Capsule, CCDSolver, ColliderBuilder, ColliderSet, ImpulseJointSet,
+        IntegrationParameters, IslandManager, Isometry, MultibodyJointSet, NarrowPhase,
+        PhysicsPipeline, QueryFilter, Real, RigidBodyBuilder, RigidBodyHandle,
+        RigidBodySet, Vector,
+    },
 };
 
 /// The character-controller movement result for one requested player displacement.
@@ -28,7 +31,7 @@ pub struct PhysicsWorld {
     gravity: Vector<Real>,
     integration: IntegrationParameters,
     islands: IslandManager,
-    broad_phase: BroadPhaseBvh,
+    broad_phase: BroadPhase,
     narrow_phase: NarrowPhase,
     bodies: RigidBodySet,
     colliders: ColliderSet,
@@ -53,7 +56,7 @@ impl PhysicsWorld {
             gravity: Vector::new(0.0, -9.81, 0.0),
             integration,
             islands: IslandManager::new(),
-            broad_phase: BroadPhaseBvh::new(),
+            broad_phase: BroadPhase::new(),
             narrow_phase: NarrowPhase::new(),
             bodies: RigidBodySet::new(),
             colliders: ColliderSet::new(),
