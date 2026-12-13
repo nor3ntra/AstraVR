@@ -1,0 +1,14 @@
+name: Rust CI
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test core
+        run: cargo test --locked
+      - name: Check PCVR dependencies
+        run: cargo check --features pcvr-runtime
