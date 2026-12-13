@@ -12,20 +12,21 @@ Windows x64 PCVR experiment targeting the system OpenXR loader, Virtual Desktop'
 
 ## Implemented and build-checked
 
-The current Windows CI pipeline verifies:
+The Windows CI pipeline checks and tests:
 
-- OpenXR instance/session creation and Vulkan enable2 device negotiation with the active runtime.
-- Two independent stereo swapchains and a Vulkan graphics pipeline that compiles embedded WGSL to SPIR-V using Naga and draws a diagnostic triangle into both eyes.
-- OpenXR controller actions for left/right grip poses, squeeze values and thumbsticks, with Touch and Index profile suggestions.
-- Optional OpenXR hand tracking and pinch-derived grip values when XR_EXT_hand_tracking is exposed by the runtime.
-- Optional eye-gaze pose input when XR_EXT_eye_gaze_interaction is exposed by the runtime. When unavailable, the app falls back to uniform, gaze-independent rendering.
-- Rapier 0.28 scene collision, a kinematic player capsule, thumbstick locomotion, nearby hand-surface contact queries and anchored climbing translation.
-- A generic physics test prop with squeeze-to-grab, preserved hand-relative offset and bounded release velocity.
+- OpenXR instance/session creation, Vulkan enable2 negotiation, stereo swapchains and per-eye projection submission.
+- A Vulkan shader pipeline that compiles embedded WGSL into SPIR-V with Naga and draws a diagnostic triangle to each eye.
+- OpenXR controller pose, squeeze and thumbstick actions with Touch and Index interaction-profile suggestions.
+- Optional hand-joint tracking and pinch-derived grip input when XR_EXT_hand_tracking is advertised.
+- Optional eye-gaze pose tracking when XR_EXT_eye_gaze_interaction is advertised, with uniform-rendering fallback.
+- Optional XR_FB_body_tracking with XR_META_body_tracking_full_body when both are advertised; otherwise controller/hand targets and foot probes are used.
+- Rapier 0.28 collision world, capsule character movement, thumbstick locomotion, hand contact queries, and collision-constrained climbing movement.
+- A generic physics prop with preserved hand-relative grab offset and bounded release velocity.
 - A spring-driven procedural five-finger articulation model.
-- A full-body two-bone IK solver for both arms and both legs, with avatar-specific segment lengths.
-- FBX hierarchy/mesh/skin-deformer/blend-shape metadata inspection through ufbx for an asset supplied by the user and authorized for use.
+- Full-body two-bone IK for both arms and legs using avatar segment measurements.
+- FBX import through ufbx into engine-owned CPU buffers: triangle geometry, positions, normals, UVs, skeleton hierarchy/transforms, skin-cluster inverse binds, four normalized vertex influences, and blend-shape position offsets.
 
-The latest Windows CI run passed the core tests, all 12 PCVR library tests, and the OpenXR/Vulkan executable check. The workflow now also builds a release executable and publishes it as the `astravr-pcvr-win64` artifact.
+The CI workflow runs core tests, PCVR library tests, an executable compile check, a Windows x64 release build, and publishes the release executable as the `astravr-pcvr-win64` artifact.
 
 ## Build and run
 
@@ -37,29 +38,29 @@ cargo test --features pcvr-runtime --lib
 cargo run --release --features pcvr-runtime --bin pcvr-smoke
 ```
 
-To inspect an authorized FBX model on startup:
+To load an authorized FBX avatar into CPU-side runtime buffers during startup:
 
 ```powershell
 cargo run --release --features pcvr-runtime --bin pcvr-smoke -- --avatar "C:\Models\avatar.fbx"
 ```
 
-The executable discovers the active OpenXR runtime; it does not change runtime selection. It needs a working OpenXR loader and Vulkan driver installed on the Windows PC.
+The executable discovers whichever OpenXR runtime is active; it does not change runtime selection. It needs a working OpenXR loader and Vulkan driver on the PC.
 
 ## Remaining work before this is a complete player controller
 
-This is still a development bring-up build, not the finished project. Important missing pieces are:
+This is still an integration/build milestone, not the finished player controller. Important missing pieces are:
 
-- A real 3D scene renderer with depth, camera projection matrices, geometry buffers, material/shader management, and a deferred G-buffer. The current renderer is a stereo diagnostic triangle/test plate, not a full 3D world.
-- A mesh/skeleton importer that uploads FBX geometry, skin weights, bind poses and morph-target deltas to the GPU. The current FBX code inventories metadata; it does not yet render or retarget the requested avatar.
-- Wiring the full-body IK solver and foot-ground probes into a skinned avatar, plus runtime body tracking when the headset/runtime supports it.
-- Collision-aware finger rigid bodies. Current finger articulation is spring-driven procedural pose data, not per-joint physics collision.
-- A finished generic prop rendering and interaction system beyond the physics test object.
-- Real application-side foveated rendering. Eye gaze is optional input only; the current renderer does not apply variable-rate shading or runtime foveation.
-- AMD FSR 4 SDK integration. The current binary does not load or invoke AMD's FSR SDK, and it does not claim FSR 4 or frame generation is active.
-- GPU synchronization/frame pacing optimization. The bring-up renderer currently waits for the graphics queue after each eye and is not performance tuned.
+- A full scene renderer with camera projection, depth, mesh vertex buffers, material/shader management and a deferred G-buffer. The Vulkan renderer is currently a stereo diagnostic triangle/test plate.
+- GPU upload and rendering of imported FBX geometry, skinning and morph targets. FBX data is now parsed into CPU-side buffers, but it is not yet rendered as the avatar.
+- Mapping the imported skeleton's actual bone names and bind-pose lengths to the full-body IK rig, and applying the IK pose to a skinned mesh.
+- Collision-aware finger rigid bodies. Finger articulation is spring-driven pose data, not per-joint collision simulation.
+- Full generic prop rendering/interaction beyond the single test prop.
+- Application-side foveated rendering. Gaze input is optional, but the renderer does not yet apply Vulkan variable-rate shading.
+- AMD FSR 4 SDK integration. This executable does not load or invoke the AMD FSR SDK and does not claim FSR 4 or frame generation is active.
+- GPU fences/timeline-semaphore frame pacing and performance work. The bring-up renderer waits for the graphics queue after each eye and is not tuned for VR frame times.
 
-VDXR extension support varies by headset and runtime version. Hand tracking, body tracking, eye gaze and any foveation path must remain optional capability-checked features. A green CI build does not prove that the app boots on a particular headset or meets headset frame-time targets; that must be tested on the actual Windows PC and VDXR setup.
+VDXR extensions vary with headset and runtime version. Hand, body and eye tracking are capability-gated. A green CI build does not prove headset startup, tracking availability, display output or target frame time. Those require a real Windows PC, headset and VDXR runtime test.
 
 ## Asset licensing
 
-The requested `naoko.fbx` is not present in this repository. Supply only model files and outfit data you are authorized to use. The importer is data-driven and does not include or extract proprietary game assets.
+The requested `naoko.fbx` is not present in this repository. Supply only model files and outfit data you are authorized to use. The importer is data-driven and does not extract proprietary game assets.
