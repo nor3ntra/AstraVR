@@ -20,6 +20,9 @@ mod app {
     use openxr as xr;
     use astravr::asset::inspect_fbx;
     use astravr::hand::FingerHand;
+    use astravr::locomotion::{step_climbing, ClimbAnchors};
+    use astravr::physics::PhysicsWorld;
+    use glam::{Quat, Vec3};
     use std::{error::Error, ffi::CStr, time::{Duration, Instant}};
 
     const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
@@ -351,6 +354,32 @@ mod app {
             &session, xr::Path::NULL, xr::Posef::IDENTITY,
         )?;
 
+        // Initial physical test room: floor, a low block and a climbable wall.
+        // Scene meshes will be rendered by the next Vulkan scene-pipeline milestone.
+        let mut physics_world = PhysicsWorld::new();
+        physics_world.add_static_box(
+            Vec3::new(0.0, -0.1, 0.0),
+            Vec3::new(12.0, 0.1, 12.0),
+            0.85,
+        );
+        physics_world.add_static_box(
+            Vec3::new(0.0, 0.35, -1.3),
+            Vec3::new(0.7, 0.35, 0.25),
+            0.8,
+        );
+        physics_world.add_static_box(
+            Vec3::new(1.6, 1.1, -1.8),
+            Vec3::new(0.12, 1.1, 1.4),
+            0.9,
+        );
+        physics_world.step(1.0 / 90.0);
+
+        let mut player_position: Option<Vec3> = None;
+        let mut player_spawn: Option<Vec3> = None;
+        let mut player_vertical_velocity = 0.0_f32;
+        let mut climb_anchors = ClimbAnchors::default();
+        let mut last_physics_tick = Instant::now();
+
         println!("AstraVR stereo test plate ready. Press Ctrl+C in this console to exit.");
         let mut events = xr::EventDataBuffer::new();
         let mut session_running = false;
@@ -438,6 +467,104 @@ mod app {
             left_fingers.step(1.0 / 90.0);
             right_fingers.step(1.0 / 90.0);
 
+            // Fixed-size kinematic player capsule driven by head-relative stick input.
+            let frame_dt = last_physics_tick.elapsed().as_secs_f32().clamp(1.0 / 240.0, 1.0 / 30.0);
+            last_physics_tick = Instant::now();
+            physics_world.step(frame_dt);
+
+            let head_position = Vec3::new(
+                located_views[0].pose.position.x,
+                located_views[0].pose.position.y,
+                located_views[0].pose.position.z,
+            );
+            if player_position.is_none() {
+                let spawn = head_position - Vec3::Y * 0.82;
+                player_position = Some(spawn);
+                player_spawn = Some(spawn);
+            }
+
+            let mut player = player_position.unwrap_or(Vec3::new(0.0, 0.82, 0.0));
+            let spawn = player_spawn.unwrap_or(player);
+            let current_player_offset = player - spawn;
+
+            let head_orientation = Quat::from_xyzw(
+                located_views[0].pose.orientation.x,
+                located_views[0].pose.orientation.y,
+                located_views[0].pose.orientation.z,
+                located_views[0].pose.orientation.w,
+            ).normalize();
+            let forward = (head_orientation * Vec3::NEG_Z).with_y(0.0).normalize_or_zero();
+            let right = forward.cross(Vec3::Y).normalize_or_zero();
+            let stick_x = if left_stick_state.is_active { left_stick_state.current_state.x } else { 0.0 };
+            let stick_y = if left_stick_state.is_active { left_stick_state.current_state.y } else { 0.0 };
+            let mut desired_move = (right * stick_x + forward * stick_y).clamp_length_max(1.0)
+                * (1.8 * frame_dt);
+
+            if !player_vertical_velocity.is_finite() {
+                player_vertical_velocity = 0.0;
+            }
+            player_vertical_velocity = (player_vertical_velocity - 9.81 * frame_dt).max(-12.0);
+            desired_move.y = player_vertical_velocity * frame_dt;
+
+            let left_hand_stage = Vec3::new(
+                left_hand_location.pose.position.x,
+                left_hand_location.pose.position.y,
+                left_hand_location.pose.position.z,
+            ) + current_player_offset;
+            let right_hand_stage = Vec3::new(
+                right_hand_location.pose.position.x,
+                right_hand_location.pose.position.y,
+                right_hand_location.pose.position.z,
+            ) + current_player_offset;
+
+            let left_hand_valid = left_pose_active
+                && left_hand_location.location_flags.contains(
+                    xr::SpaceLocationFlags::POSITION_VALID
+                );
+            let right_hand_valid = right_pose_active
+                && right_hand_location.location_flags.contains(
+                    xr::SpaceLocationFlags::POSITION_VALID
+                );
+
+            let left_contact = if left_hand_valid && left_grip_value > 0.55 {
+                physics_world.closest_surface_contact(left_hand_stage, 0.16)
+            } else {
+                None
+            };
+            let right_contact = if right_hand_valid && right_grip_value > 0.55 {
+                physics_world.closest_surface_contact(right_hand_stage, 0.16)
+            } else {
+                None
+            };
+
+            let climb_delta = step_climbing(
+                &mut climb_anchors,
+                [
+                    left_hand_valid.then_some(left_hand_stage),
+                    right_hand_valid.then_some(right_hand_stage),
+                ],
+                [left_contact, right_contact],
+                [left_grip_value, right_grip_value],
+                frame_dt,
+                2.8,
+            );
+            desired_move += climb_delta;
+
+            if let Some(movement) = physics_world.move_player_capsule(
+                player,
+                0.22,
+                0.60,
+                desired_move,
+                frame_dt,
+            ) {
+                player += movement.translation;
+                if movement.grounded && player_vertical_velocity < 0.0 {
+                    player_vertical_velocity = 0.0;
+                }
+            }
+            player_position = Some(player);
+            let player_offset = player - spawn;
+
             if last_input_log.elapsed() >= Duration::from_secs(2) {
                 let left_pos = left_hand_location.pose.position;
                 let right_pos = right_hand_location.pose.position;
@@ -491,9 +618,18 @@ mod app {
                     height: right_extent.height as i32,
                 },
             };
+            let mut left_view_pose = located_views[0].pose;
+            left_view_pose.position.x += player_offset.x;
+            left_view_pose.position.y += player_offset.y;
+            left_view_pose.position.z += player_offset.z;
+            let mut right_view_pose = located_views[1].pose;
+            right_view_pose.position.x += player_offset.x;
+            right_view_pose.position.y += player_offset.y;
+            right_view_pose.position.z += player_offset.z;
+
             let projection_views = [
                 xr::CompositionLayerProjectionView::new()
-                    .pose(located_views[0].pose)
+                    .pose(left_view_pose)
                     .fov(located_views[0].fov)
                     .sub_image(
                         xr::SwapchainSubImage::new()
@@ -502,7 +638,7 @@ mod app {
                             .image_rect(left_rect),
                     ),
                 xr::CompositionLayerProjectionView::new()
-                    .pose(located_views[1].pose)
+                    .pose(right_view_pose)
                     .fov(located_views[1].fov)
                     .sub_image(
                         xr::SwapchainSubImage::new()
@@ -532,6 +668,7 @@ mod app {
             frame_waiter,
             frame_stream,
             hand_trackers,
+            physics_world,
             xr_instance,
         ));
 
