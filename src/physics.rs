@@ -5,7 +5,7 @@ use rapier3d::{
     prelude::{
         BroadPhase, Capsule, CCDSolver, ColliderBuilder, ColliderSet, ImpulseJointSet,
         IntegrationParameters, IslandManager, Isometry, MultibodyJointSet, NarrowPhase,
-        PhysicsPipeline, QueryFilter, Real, RigidBodyBuilder, RigidBodyHandle,
+        PhysicsPipeline, Point, QueryFilter, Real, RigidBodyBuilder, RigidBodyHandle,
         RigidBodySet, Vector,
     },
 };
@@ -229,6 +229,31 @@ impl PhysicsWorld {
         })
     }
 
+    /// Find the nearest non-sensor scene surface within a hand-contact radius.
+    /// Returns a world-space contact point suitable for the climbing anchor solver.
+    pub fn closest_surface_contact(
+        &self,
+        position: glam::Vec3,
+        max_distance: f32,
+    ) -> Option<glam::Vec3> {
+        if !position.is_finite() || !max_distance.is_finite() || max_distance <= 0.0 {
+            return None;
+        }
+        let queries = self.broad_phase.as_query_pipeline(
+            self.narrow_phase.query_dispatcher(),
+            &self.bodies,
+            &self.colliders,
+            QueryFilter::default(),
+        );
+        let point = Point::new(position.x, position.y, position.z);
+        let (_, projection) = queries.project_point(point, max_distance, false)?;
+        Some(glam::Vec3::new(
+            projection.point.x,
+            projection.point.y,
+            projection.point.z,
+        ))
+    }
+
     pub fn set_linear_velocity(&mut self, handle: RigidBodyHandle, velocity: glam::Vec3) -> bool {
         let Some(body) = self.bodies.get_mut(handle) else {
             return false;
@@ -337,6 +362,23 @@ mod tests {
 
         assert!(moved.translation.x < 2.0);
         assert!(moved.translation.x >= 0.0);
+    }
+
+    #[test]
+    fn finds_nearby_climbing_surface_contact() {
+        let mut world = PhysicsWorld::new();
+        world.add_static_box(
+            glam::Vec3::new(1.0, 1.0, 0.0),
+            glam::Vec3::new(0.1, 1.0, 1.0),
+            0.8,
+        );
+        world.step(1.0 / 90.0);
+
+        let contact = world.closest_surface_contact(
+            glam::Vec3::new(0.85, 1.0, 0.0),
+            0.2,
+        ).unwrap();
+        assert!((contact.x - 0.9).abs() < 0.02);
     }
 
     #[test]
