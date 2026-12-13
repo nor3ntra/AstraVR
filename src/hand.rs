@@ -1,5 +1,7 @@
+use glam::{Quat, Vec3};
+
 //! Lightweight spring-damper finger articulation driven by tracked or controller-derived targets.
-//! This is a procedural hand rig layer; collision-aware finger bodies are a later physics milestone.
+//! This is a procedural spring rig that also generates world-space finger-joint collision proxies.
 
 pub const FINGER_COUNT: usize = 5;
 pub const JOINTS_PER_FINGER: usize = 3;
@@ -107,6 +109,53 @@ impl FingerHand {
         }
     }
 
+    /// Return four collision-proxy points per finger (base plus three joint/tip points).
+    /// Hand-local geometry is transformed into world space using the tracked palm pose.
+    pub fn collision_points(
+        &self,
+        palm_position: Vec3,
+        palm_rotation: Quat,
+    ) -> [[Vec3; JOINTS_PER_FINGER + 1]; FINGER_COUNT] {
+        let rotation = if palm_rotation.is_finite() && palm_rotation.length_squared() > 1.0e-8 {
+            palm_rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let angles = self.angles();
+        let mut output = [[palm_position; JOINTS_PER_FINGER + 1]; FINGER_COUNT];
+
+        for finger in 0..FINGER_COUNT {
+            let is_thumb = finger == 0;
+            let base = if is_thumb {
+                Vec3::new(-0.040, -0.006, -0.010)
+            } else {
+                let spread = (finger as f32 - 2.5) * 0.016;
+                Vec3::new(spread, 0.0, -0.010)
+            };
+            let base_direction = if is_thumb {
+                Vec3::new(-0.62, 0.0, -0.78).normalize()
+            } else {
+                Vec3::NEG_Z
+            };
+
+            output[finger][0] = palm_position + rotation * base;
+            let mut flexion = 0.0_f32;
+            for joint in 0..JOINTS_PER_FINGER {
+                flexion += angles[finger][joint].clamp(0.0, 1.45);
+                let bend = Quat::from_rotation_x(flexion);
+                let direction = rotation * (bend * base_direction);
+                let segment_length = if is_thumb {
+                    0.026
+                } else {
+                    0.031 - joint as f32 * 0.002
+                };
+                output[finger][joint + 1] =
+                    output[finger][joint] + direction * segment_length;
+            }
+        }
+        output
+    }
+
     pub fn angles(&self) -> [[f32; JOINTS_PER_FINGER]; FINGER_COUNT] {
         std::array::from_fn(|finger| {
             std::array::from_fn(|joint| self.joints[finger][joint].angle)
@@ -128,6 +177,18 @@ mod tests {
         let angles = hand.angles();
         assert!(angles[1][1] > 0.8);
         assert!(angles.iter().flatten().all(|angle| angle.is_finite()));
+    }
+
+    #[test]
+    fn collision_points_are_finite_and_follow_the_palm_pose() {
+        let mut hand = FingerHand::default();
+        hand.set_grip_target(0.8);
+        hand.step(1.0 / 90.0);
+        let origin = Vec3::new(0.2, 1.1, -0.3);
+        let points = hand.collision_points(origin, Quat::from_rotation_y(0.5));
+        assert!(points.iter().flatten().all(|point| point.is_finite()));
+        assert!((points[2][0] - origin).length() > 0.01);
+        assert!((points[2][3] - points[2][0]).length() > 0.03);
     }
 
     #[test]

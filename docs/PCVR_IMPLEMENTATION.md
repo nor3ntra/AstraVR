@@ -20,7 +20,7 @@ Rapier 0.28 supplies the rigid-body scene, fixed-step gravity, a capsule charact
 
 The player loop uses head-yaw-relative thumbstick movement. Climbing anchors a gripping hand to the nearest scene surface and turns hand movement into bounded player translation, then passes that displacement through the capsule collision controller. The interaction test prop preserves its hand-relative offset when grabbed and inherits bounded hand velocity when released.
 
-Five-finger articulation is currently a spring-damper pose model driven by controller squeeze or hand pinch. Collision-aware rigid finger chains still need to be added.
+Five-finger articulation is a spring-damper pose model driven by controller squeeze or hand pinch. Kinematic collision proxy spheres are updated at the base, joints and tips so they can contact ordinary dynamic props. Constrained rigid finger bone chains are still future work.
 
 ## Avatar / FBX pipeline
 
@@ -31,19 +31,19 @@ The ufbx importer copies data out of the parser scene into engine-owned buffers:
 - Skin clusters with inverse-bind transforms and up to four sorted, normalized influences per vertex.
 - Blend-shape target names and per-corner position offsets.
 
-The app can load a user-supplied authorized model using:
+The app can load a user-supplied authorized model, combine all imported mesh geometry for a static per-eye Vulkan preview, and infer common humanoid bone names and bind-pose limb lengths using:
 
 ```powershell
 cargo run --release --features pcvr-runtime --bin pcvr-smoke -- --avatar "C:\Models\avatar.fbx"
 ```
 
-The next avatar stage is to map actual rig names, attach imported skin clusters to skeleton joint indices, apply the solved full-body pose, and upload meshes/morph buffers to Vulkan. The user's requested `naoko.fbx` has not been supplied, so there is no asset-specific rig mapping yet.
+The next avatar stage is to upload skin weights and inverse-bind data, evaluate the skeletal pose on the GPU, and apply blend-shape weights. The current mesh preview is still unskinned. The user's requested `naoko.fbx` has not been supplied, so there is no asset-specific rig mapping yet.
 
 ## FSR and foveation
 
-FSR 4 remains a separate integration. The renderer must use AMD's official FSR SDK, its supported Vulkan interface, and the required color/depth/motion/jitter/timing inputs. Do not claim FSR 4 is active until the SDK path is linked and validated on the target RX 9070 XT. Keep FSR 3 fallback and off as explicit reported modes.
+AstraVR loads AMD's official Vulkan FSR loader and queries provider versions when Vulkan 1.2 is available. This is SDK discovery only: no upscaler context is created and no FSR dispatch is submitted. A real integration still needs the SDK's Vulkan backend/context descriptors, correctly transitioned input/output resources, depth and motion vectors, jitter, and per-frame dispatch. Keep native resolution as the fallback until the SDK path is active.
 
-Eye gaze is only an optional input path today. VDXR's documented extension set does not guarantee runtime-managed foveation. Application-side Vulkan variable-rate shading needs a compatible physical-device feature and a validated gaze-to-rate-map path; otherwise render uniformly.
+Eye gaze is only an optional input path today. VDXR's documented extension set does not guarantee runtime-managed foveation. Eye gaze is read when available, but there is no shading-rate image or dynamic rate map yet. Application-side foveation needs a compatible Vulkan fragment-shading-rate feature and a validated gaze-to-rate-map path; otherwise render uniformly.
 
 ## Build and hardware test gates
 

@@ -22,7 +22,7 @@ mod app {
     use astravr::asset::{load_fbx, FbxAsset};
     use astravr::avatar::{solve_full_body, FullBodyLengths, FullBodyTargets};
     use astravr::retarget::map_avatar;
-    use astravr::hand::FingerHand;
+    use astravr::hand::{FingerHand, FINGER_COUNT, JOINTS_PER_FINGER};
     use astravr::fsr::FsrRuntime;
     use astravr::interaction::{GrabState, Grabbable, RigidPose};
     use astravr::locomotion::{step_climbing, ClimbAnchors};
@@ -191,9 +191,9 @@ mod app {
 
         let requested_vk_version = vk::make_api_version(
             0,
-            selected_vk_version.major(),
-            selected_vk_version.minor(),
-            selected_vk_version.patch(),
+            selected_vk_version.major() as u32,
+            selected_vk_version.minor() as u32,
+            selected_vk_version.patch() as u32,
         );
         let app_info = vk::ApplicationInfo::default()
             .application_version(1)
@@ -668,6 +668,19 @@ mod app {
         });
         let mut previous_prop_hand_position: Option<Vec3> = None;
 
+        // Tracked finger-joint collision proxies. These kinematic spheres are updated
+        // from the spring rig each frame and can make contact with ordinary dynamic props.
+        let mut left_finger_bodies = Vec::with_capacity(FINGER_COUNT * (JOINTS_PER_FINGER + 1));
+        let mut right_finger_bodies = Vec::with_capacity(FINGER_COUNT * (JOINTS_PER_FINGER + 1));
+        for _ in 0..(FINGER_COUNT * (JOINTS_PER_FINGER + 1)) {
+            left_finger_bodies.push(
+                physics_world.add_kinematic_ball(Vec3::new(0.0, -10.0, 0.0), 0.011),
+            );
+            right_finger_bodies.push(
+                physics_world.add_kinematic_ball(Vec3::new(0.0, -10.0, 0.0), 0.011),
+            );
+        }
+
         physics_world.step(1.0 / 90.0);
 
         let mut player_position: Option<Vec3> = None;
@@ -777,8 +790,6 @@ mod app {
             // Fixed-size kinematic player capsule driven by head-relative stick input.
             let frame_dt = last_physics_tick.elapsed().as_secs_f32().clamp(1.0 / 240.0, 1.0 / 30.0);
             last_physics_tick = Instant::now();
-            physics_world.step(frame_dt);
-
             let head_position = Vec3::new(
                 located_views[0].pose.position.x,
                 located_views[0].pose.position.y,
@@ -947,6 +958,25 @@ mod app {
                 rotation: right_hand_rotation,
             };
 
+            let left_collision_points =
+                left_fingers.collision_points(left_rigid_pose.position, left_rigid_pose.rotation);
+            for (body, point) in left_finger_bodies
+                .iter()
+                .zip(left_collision_points.into_iter().flatten())
+            {
+                let target = if left_hand_valid { point } else { Vec3::new(0.0, -10.0, 0.0) };
+                let _ = physics_world.set_kinematic_translation(*body, target);
+            }
+            let right_collision_points =
+                right_fingers.collision_points(right_rigid_pose.position, right_rigid_pose.rotation);
+            for (body, point) in right_finger_bodies
+                .iter()
+                .zip(right_collision_points.into_iter().flatten())
+            {
+                let target = if right_hand_valid { point } else { Vec3::new(0.0, -10.0, 0.0) };
+                let _ = physics_world.set_kinematic_translation(*body, target);
+            }
+
             match prop_grabbable.state {
                 GrabState::Free => {
                     let left_can_grab = left_hand_valid
@@ -993,6 +1023,9 @@ mod app {
                     }
                 }
             }
+
+            // Advance the world after the tracked hand proxies and held props have been updated.
+            physics_world.step(frame_dt);
 
             let left_contact = if left_hand_valid && left_grip_value > 0.55 {
                 physics_world.closest_surface_contact(left_hand_stage, 0.16)
@@ -1582,7 +1615,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 "#;
 
     fn build_preview_vertices(asset: Option<&FbxAsset>) -> Vec<GpuVertex> {
-        let Some(mesh) = asset.and_then(|asset| asset.meshes.first()) else {
+        let Some(asset) = asset else {
             return vec![
                 GpuVertex { position: [-0.62, -0.55, 0.0], color: [0.10, 0.88, 0.98] },
                 GpuVertex { position: [0.62, -0.55, 0.0], color: [0.98, 0.48, 0.18] },
@@ -1590,24 +1623,30 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             ];
         };
 
-        let Some(first) = mesh.vertices.first() else {
+        const MAX_PREVIEW_VERTICES: usize = 999_999;
+        let source_vertices = asset.meshes
+            .iter()
+            .flat_map(|mesh| mesh.vertices.iter())
+            .take(MAX_PREVIEW_VERTICES)
+            .collect::<Vec<_>>();
+        let Some(first) = source_vertices.first() else {
             return build_preview_vertices(None);
         };
+
         let mut min = Vec3::from_array(first.position);
         let mut max = min;
-        for vertex in mesh.vertices.iter().take(1_000_000) {
+        for vertex in &source_vertices {
             let point = Vec3::from_array(vertex.position);
             min = min.min(point);
             max = max.max(point);
         }
 
         let center = (min + max) * 0.5;
-        let extents = max - min;
-        let largest_extent = extents.max_element().max(0.001);
+        let largest_extent = (max - min).max_element().max(0.001);
         let scale = 1.35 / largest_extent;
-        let mut output = Vec::with_capacity(mesh.vertices.len().min(1_000_000));
+        let mut output = Vec::with_capacity(source_vertices.len());
 
-        for vertex in mesh.vertices.iter().take(1_000_000) {
+        for vertex in source_vertices {
             let point = (Vec3::from_array(vertex.position) - center) * scale;
             let normal = Vec3::from_array(vertex.normal).normalize_or_zero();
             let light = (0.35 + 0.65 * normal.dot(Vec3::new(-0.3, 0.8, 0.5).normalize()).abs())

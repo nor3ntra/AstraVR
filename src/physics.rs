@@ -119,6 +119,30 @@ impl PhysicsWorld {
         body
     }
 
+    /// Add a kinematic collision sphere used by tracked finger joints.
+    pub fn add_kinematic_ball(
+        &mut self,
+        position: glam::Vec3,
+        radius: f32,
+    ) -> RigidBodyHandle {
+        let position = if position.is_finite() {
+            position
+        } else {
+            glam::Vec3::new(0.0, -100.0, 0.0)
+        };
+        let body = self.bodies.insert(
+            RigidBodyBuilder::kinematic_position_based()
+                .translation(Vector::new(position.x, position.y, position.z))
+                .build(),
+        );
+        let collider = ColliderBuilder::ball(radius.max(0.002))
+            .friction(0.4)
+            .restitution(0.0)
+            .build();
+        self.colliders.insert_with_parent(collider, body, &mut self.bodies);
+        body
+    }
+
     /// Add a dynamic ball, useful for verifying that the simulation is stepping.
     pub fn add_dynamic_ball(
         &mut self,
@@ -265,6 +289,23 @@ impl PhysicsWorld {
         true
     }
 
+    /// Set the next kinematic pose for tracked collision proxies.
+    /// Rapier computes their velocity from the current and next transforms.
+    pub fn set_kinematic_translation(
+        &mut self,
+        handle: RigidBodyHandle,
+        position: glam::Vec3,
+    ) -> bool {
+        if !position.is_finite() {
+            return false;
+        }
+        let Some(body) = self.bodies.get_mut(handle) else {
+            return false;
+        };
+        body.set_next_kinematic_position(Isometry::translation(position.x, position.y, position.z));
+        true
+    }
+
     pub fn set_linear_velocity(&mut self, handle: RigidBodyHandle, velocity: glam::Vec3) -> bool {
         let Some(body) = self.bodies.get_mut(handle) else {
             return false;
@@ -390,6 +431,17 @@ mod tests {
             0.2,
         ).unwrap();
         assert!((contact.x - 0.9).abs() < 0.02);
+    }
+
+    #[test]
+    fn kinematic_finger_proxy_moves_to_tracked_joint_position() {
+        let mut world = PhysicsWorld::new();
+        let finger = world.add_kinematic_ball(glam::Vec3::new(0.0, -10.0, 0.0), 0.012);
+        let target = glam::Vec3::new(0.25, 1.2, -0.4);
+        assert!(world.set_kinematic_translation(finger, target));
+        world.step(1.0 / 90.0);
+        let pose = world.pose(finger).unwrap();
+        assert!((pose.translation - target).length() < 1.0e-4);
     }
 
     #[test]
