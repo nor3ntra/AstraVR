@@ -245,7 +245,7 @@ impl PhysicsWorld {
             QueryFilter::default(),
         );
         let point = Point::new(position.x, position.y, position.z);
-        let (_, projection) = queries.project_point(point, max_distance, false)?;
+        let (_, projection) = queries.project_point(&point, max_distance, false)?;
         Some(glam::Vec3::new(
             projection.point.x,
             projection.point.y,
