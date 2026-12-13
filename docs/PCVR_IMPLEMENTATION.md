@@ -1,32 +1,56 @@
 # Windows PCVR implementation notes
 
-## VDXR contract
+## Runtime and graphics setup
 
-VDXR is the OpenXR runtime selected by Virtual Desktop Streamer. AstraVR must use the system OpenXR loader and the currently active runtime; it must not bundle, launch, or assume a particular runtime. The VDXR developer extension list documents Vulkan enable/enable2 and requires timeline semaphores when using XR_KHR_vulkan_enable. It also lists hand joints, body joints and eye-gaze extensions, but tracking availability depends on the connected headset.
+VDXR is selected through Virtual Desktop Streamer. AstraVR uses the system OpenXR loader and discovers the active runtime at startup; it does not bundle or hard-code VDXR.
 
-The currently documented VDXR extension list does not list XR_FB_foveation. Therefore, do not assume runtime-managed foveation. Implement foveation as an optional application-side path: use eye gaze only if XR_EXT_eye_gaze_interaction is advertised and valid at runtime, and use Vulkan fragment shading rate only if the physical device exposes the needed feature/extension. Otherwise render both eyes uniformly. Keep this path behind capability checks.
+The smoke app requires `XR_KHR_vulkan_enable2`, asks OpenXR for the runtime-compatible Vulkan device, creates a Vulkan session, and submits one color swapchain per stereo eye. It compiles an embedded WGSL diagnostic shader to SPIR-V with Naga and draws a triangle to each eye. It currently waits for the Vulkan graphics queue to become idle after each eye. That is deliberately conservative bring-up synchronization, not a production frame loop.
 
-## FSR 4 / Vulkan
+## Tracking features
 
-Use the official AMD FSR SDK's Vulkan loader/effect DLL integration. AMD's current SDK documentation describes FSR Upscaling 4.1.2 and Vulkan 1.2 support, with the RX 9070 XT in the supported RX 9000 family. This is not a shader toggle: the renderer must provide the SDK's required color, depth, motion-vector, jitter and frame timing inputs, and must use the SDK's documented API and signed DLLs. Keep a selectable FSR 3.1 fallback and expose the actual active mode in diagnostics. Do not rely on driver override to turn an arbitrary Vulkan renderer into FSR 4.
+- Controller pose, squeeze and thumbstick actions are always the baseline input path.
+- `XR_EXT_hand_tracking` is enabled only when advertised. Thumb/index distance supplies a pinch grip fallback.
+- `XR_EXT_eye_gaze_interaction` is enabled only when advertised. Gaze pose is read for diagnostics; it is not yet used for shading-rate decisions.
+- `XR_FB_body_tracking` is enabled only when advertised. `XR_META_body_tracking_full_body` is also enabled when available and requests the 84-joint set. Without it, the app uses available upper-body tracking plus foot-ground probes.
+- Runtime tracking quality and joint validity must be respected. Do not assume every headset exposes hand, eye or full-body data.
 
-FSR 4 is temporal upscaling, not a replacement for correct VR stereo rendering or headset reprojection. Validate image stability and latency at the headset's target refresh rate before enabling it by default.
+## Player physics and interaction
 
-## OpenXR/Vulkan smoke application
+Rapier 0.28 supplies the rigid-body scene, fixed-step gravity, a capsule character controller with slope limits/ground snapping, hand-surface contact queries, and generic dynamic props.
 
-The first bring-up milestone is implemented in src/bin/pcvr-smoke.rs. It creates an OpenXR HMD session, negotiates the runtime-selected Vulkan physical device using XR_KHR_vulkan_enable2, creates a separate swapchain for each eye, and submits a stereo projection layer. The diagnostic plate is composed from Vulkan render-pass clear rectangles with deliberately different left/right colors. The frame loop currently serializes GPU work with queue_wait_idle; it is a correctness-oriented bring-up path, not a performance renderer. Build/run with cargo run --features pcvr-runtime --bin pcvr-smoke on Windows.
+The player loop uses head-yaw-relative thumbstick movement. Climbing anchors a gripping hand to the nearest scene surface and turns hand movement into bounded player translation, then passes that displacement through the capsule collision controller. The interaction test prop preserves its hand-relative offset when grabbed and inherits bounded hand velocity when released.
 
-## Renderer milestones
+Five-finger articulation is currently a spring-damper pose model driven by controller squeeze or hand pinch. Collision-aware rigid finger chains still need to be added.
 
-1. OpenXR instance/system/session and Vulkan binding; enumerate extensions and physical-device requirements; create per-view swapchains.
-2. Test-plate scene with forward baseline and GPU timing; then deferred G-buffer and stereo rendering.
-3. Add optional FSR SDK integration with explicit FSR 4 / FSR 3 / off reporting.
-4. Add capability-gated eye-gaze foveation via Vulkan shading-rate support; uniform rendering fallback.
-5. Add Rapier-backed capsule controller, contact/slide resolution, climbing contacts and foot probes.
-6. Add FBX import, skeleton mapping, morph-target/outfit enumeration and avatar retargeting.
+## Avatar / FBX pipeline
 
-## Test requirements
+The ufbx importer copies data out of the parser scene into engine-owned buffers:
 
-- Windows CI runs cargo test and cargo check with the pcvr-runtime feature.
-- Hardware validation must be performed on the target RX 9070 XT with VDXR active; a CI build cannot certify runtime extension or frame pacing behavior.
-- Capture CPU/GPU frame timings, dropped frames, reprojection rate, render resolution, upscaler mode and gaze validity in a diagnostic overlay.
+- Right-handed Y-up metre-space skeleton hierarchy with local and world transforms.
+- Expanded triangle-list mesh vertices, normals and UVs.
+- Skin clusters with inverse-bind transforms and up to four sorted, normalized influences per vertex.
+- Blend-shape target names and per-corner position offsets.
+
+The app can load a user-supplied authorized model using:
+
+```powershell
+cargo run --release --features pcvr-runtime --bin pcvr-smoke -- --avatar "C:\Models\avatar.fbx"
+```
+
+The next avatar stage is to map actual rig names, attach imported skin clusters to skeleton joint indices, apply the solved full-body pose, and upload meshes/morph buffers to Vulkan. The user's requested `naoko.fbx` has not been supplied, so there is no asset-specific rig mapping yet.
+
+## FSR and foveation
+
+FSR 4 remains a separate integration. The renderer must use AMD's official FSR SDK, its supported Vulkan interface, and the required color/depth/motion/jitter/timing inputs. Do not claim FSR 4 is active until the SDK path is linked and validated on the target RX 9070 XT. Keep FSR 3 fallback and off as explicit reported modes.
+
+Eye gaze is only an optional input path today. VDXR's documented extension set does not guarantee runtime-managed foveation. Application-side Vulkan variable-rate shading needs a compatible physical-device feature and a validated gaze-to-rate-map path; otherwise render uniformly.
+
+## Build and hardware test gates
+
+Windows CI performs:
+1. Core Rust tests.
+2. PCVR library tests with Rapier/ufbx enabled.
+3. OpenXR/Vulkan executable compile check.
+4. Windows x64 release build and artifact upload.
+
+Hardware acceptance still needs to verify the active VDXR runtime, headset session startup, visible stereo output, controller actions, hand/body/gaze availability, player collision and climbing, FSR mode, foveation mode, reprojection and frame timing on the target system.
