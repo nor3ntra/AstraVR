@@ -426,6 +426,10 @@ mod app {
                 frame_state.predicted_display_time,
                 &space,
             )?;
+            if located_views.len() != 2 {
+                frame_stream.end(frame_state.predicted_display_time, blend_mode, &[])?;
+                continue;
+            }
 
             session.sync_actions(&[(&action_set).into()])?;
             let left_pose_active = left_hand_pose.is_active(&session, xr::Path::NULL)?;
@@ -587,11 +591,6 @@ mod app {
                 );
                 last_input_log = Instant::now();
             }
-            if located_views.len() != 2 {
-                frame_stream.end(frame_state.predicted_display_time, blend_mode, &[])?;
-                continue;
-            }
-
             // Distinct per-eye palettes make stereo routing and eye ordering easy to inspect.
             unsafe {
                 render_eye(
