@@ -4,10 +4,10 @@
 //! HumanIK-style labels to a small semantic rig, then measures the user's actual bind pose.
 
 use crate::{
-    asset::{FbxAsset, FbxSkeletonNode},
+    asset::{FbxAsset, FbxMatrix3x4, FbxSkeletonNode},
     avatar::{FullBodyLengths, FullBodyPose},
 };
-use glam::Vec3;
+use glam::{Mat4, Quat, Vec3, Vec4};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -204,7 +204,9 @@ impl AvatarRetargetMap {
             (HumanoidBone::Chest, pose.chest),
             (HumanoidBone::Head, pose.head),
             (HumanoidBone::LeftShoulder, pose.shoulders[0]),
+            (HumanoidBone::LeftUpperArm, pose.shoulders[0]),
             (HumanoidBone::RightShoulder, pose.shoulders[1]),
+            (HumanoidBone::RightUpperArm, pose.shoulders[1]),
             (HumanoidBone::LeftLowerArm, pose.elbows[0]),
             (HumanoidBone::RightLowerArm, pose.elbows[1]),
             (HumanoidBone::LeftHand, pose.wrists[0]),
@@ -249,6 +251,150 @@ fn matrix_translation(node: &FbxSkeletonNode) -> Option<Vec3> {
     position.is_finite().then_some(position)
 }
 
+/// CPU-skin a mesh into OpenXR local-space coordinates using the current IK targets.
+///
+/// The imported FBX contains bind-pose global transforms and per-cluster geometry-to-bone
+/// matrices. Retargeted joint positions replace the corresponding bind-pose joint positions;
+/// child directions supply a simple swing rotation. This gives the preview a live skinned
+/// deformation path while a GPU skinning palette is still a later optimization.
+pub fn skin_mesh_positions(
+    asset: &FbxAsset,
+    mesh_index: usize,
+    retargeted_joints: &[RetargetedJoint],
+) -> Option<Vec<Vec3>> {
+    let mesh = asset.meshes.get(mesh_index)?;
+    if mesh.vertices.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut targets_by_node = HashMap::<usize, Vec3>::new();
+    for target in retargeted_joints {
+        if target.world_position.is_finite() && target.node_index < asset.skeleton.len() {
+            targets_by_node.insert(target.node_index, target.world_position);
+        }
+    }
+
+    // Translate unmapped bones with the hips so the entire rig stays in the tracked body space.
+    let root_binding = retargeted_joints.iter().find(|target| target.bone == HumanoidBone::Hips);
+    let root_bind = root_binding
+        .and_then(|target| asset.skeleton.get(target.node_index))
+        .and_then(matrix_position)
+        .unwrap_or(Vec3::ZERO);
+    let root_live = root_binding
+        .map(|target| target.world_position)
+        .unwrap_or(root_bind);
+    let root_offset = root_live - root_bind;
+
+    let mut skeleton_by_name = HashMap::<String, usize>::new();
+    for (index, node) in asset.skeleton.iter().enumerate() {
+        skeleton_by_name
+            .entry(normalize_bone_name(&node.name))
+            .or_insert(index);
+    }
+
+    let mut bone_matrices = Vec::<Option<Mat4>>::with_capacity(mesh.bones.len());
+    for skin_bone in &mesh.bones {
+        let node_index = skeleton_by_name
+            .get(&normalize_bone_name(&skin_bone.name))
+            .copied();
+        let Some(node_index) = node_index else {
+            bone_matrices.push(None);
+            continue;
+        };
+        let Some(node) = asset.skeleton.get(node_index) else {
+            bone_matrices.push(None);
+            continue;
+        };
+        let bind_world = matrix_to_mat4(node.world_transform);
+        let bind_position = matrix_position(node).unwrap_or(Vec3::ZERO);
+        let current_position = targets_by_node
+            .get(&node_index)
+            .copied()
+            .unwrap_or(bind_position + root_offset);
+
+        // Aim the bone at its first mapped child to follow the IK chain while preserving
+        // the bind-pose twist as far as this position-only solver allows.
+        let mut swing = Quat::IDENTITY;
+        if let Some((child_index, child)) = asset.skeleton.iter().enumerate().find(|(index, child)| {
+            child.parent.as_deref() == Some(node.name.as_str())
+                && targets_by_node.contains_key(index)
+        }) {
+            let bind_child = matrix_position(child).unwrap_or(bind_position);
+            let current_child = targets_by_node
+                .get(&child_index)
+                .copied()
+                .unwrap_or(bind_child + root_offset);
+            let bind_direction = bind_child - bind_position;
+            let current_direction = current_child - current_position;
+            if bind_direction.length_squared() > 1.0e-6
+                && current_direction.length_squared() > 1.0e-6
+            {
+                swing = Quat::from_rotation_arc(
+                    bind_direction.normalize(),
+                    current_direction.normalize(),
+                );
+            }
+        }
+
+        let current_world = Mat4::from_translation(current_position)
+            * Mat4::from_quat(swing)
+            * Mat4::from_translation(-bind_position)
+            * bind_world;
+        bone_matrices.push(Some(
+            current_world * matrix_to_mat4(skin_bone.inverse_bind),
+        ));
+    }
+
+    let mut output = Vec::with_capacity(mesh.vertices.len());
+    for (vertex_index, vertex) in mesh.vertices.iter().enumerate() {
+        let position = Vec3::from_array(vertex.position);
+        let mut skinned = Vec3::ZERO;
+        let mut total_weight = 0.0_f32;
+
+        if let Some(influences) = mesh.skin_weights.get(vertex_index) {
+            for influence in influences {
+                if influence.weight <= 0.0 || !influence.weight.is_finite() {
+                    continue;
+                }
+                let Some(matrix) = bone_matrices
+                    .get(influence.bone_index as usize)
+                    .and_then(|matrix| *matrix)
+                else {
+                    continue;
+                };
+                let transformed = matrix.transform_point3(position);
+                if transformed.is_finite() {
+                    skinned += transformed * influence.weight;
+                    total_weight += influence.weight;
+                }
+            }
+        }
+
+        if total_weight > 1.0e-5 {
+            output.push(skinned / total_weight);
+        } else {
+            output.push(position + root_offset);
+        }
+    }
+
+    Some(output)
+}
+
+fn matrix_position(node: &FbxSkeletonNode) -> Option<Vec3> {
+    let translation = node.world_transform.columns[3];
+    let position = Vec3::new(translation[0], translation[1], translation[2]);
+    position.is_finite().then_some(position)
+}
+
+fn matrix_to_mat4(matrix: FbxMatrix3x4) -> Mat4 {
+    Mat4::from_cols(
+        Vec4::new(matrix.columns[0][0], matrix.columns[0][1], matrix.columns[0][2], 0.0),
+        Vec4::new(matrix.columns[1][0], matrix.columns[1][1], matrix.columns[1][2], 0.0),
+        Vec4::new(matrix.columns[2][0], matrix.columns[2][1], matrix.columns[2][2], 0.0),
+        Vec4::new(matrix.columns[3][0], matrix.columns[3][1], matrix.columns[3][2], 1.0),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +409,59 @@ mod tests {
             world_transform: transform,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn skin_mesh_positions_applies_live_joint_translation() {
+        use crate::asset::{FbxInfluence, FbxMeshData, FbxSkinBone, FbxVertex};
+
+        let mut bind_world = FbxMatrix3x4::default();
+        bind_world.columns[3] = [0.0, 1.0, 0.0];
+        let mut inverse_bind = FbxMatrix3x4::default();
+        inverse_bind.columns[3] = [0.0, -1.0, 0.0];
+
+        let asset = FbxAsset {
+            summary: FbxAssetSummary::default(),
+            skeleton: vec![FbxSkeletonNode {
+                name: "Hips".to_owned(),
+                is_bone: true,
+                world_transform: bind_world,
+                ..Default::default()
+            }],
+            meshes: vec![FbxMeshData {
+                name: "body".to_owned(),
+                vertices: vec![FbxVertex {
+                    position: [0.2, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0, 0.0],
+                    source_vertex: 0,
+                }],
+                indices: vec![0],
+                bones: vec![FbxSkinBone {
+                    name: "mixamorig:Hips".to_owned(),
+                    inverse_bind,
+                }],
+                skin_weights: vec![[
+                    FbxInfluence { bone_index: 0, weight: 1.0 },
+                    FbxInfluence::default(),
+                    FbxInfluence::default(),
+                    FbxInfluence::default(),
+                ]],
+                morph_targets: Vec::new(),
+            }],
+        };
+
+        let posed = skin_mesh_positions(
+            &asset,
+            0,
+            &[RetargetedJoint {
+                bone: HumanoidBone::Hips,
+                node_index: 0,
+                world_position: Vec3::new(0.0, 2.0, 0.0),
+            }],
+        ).unwrap();
+
+        assert!((posed[0] - Vec3::new(0.2, 1.0, 0.0)).length() < 1.0e-4);
     }
 
     #[test]
