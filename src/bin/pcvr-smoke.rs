@@ -211,6 +211,14 @@ mod app {
             None
         };
 
+        let body_tracking = BodyTrackingRuntime::create(
+            &xr_entry,
+            &xr_instance,
+            &session,
+            available.fb_body_tracking,
+            enabled.meta_body_tracking_full_body,
+        );
+
         // Standardized OpenXR actions keep controller input independent of a specific headset.
         let action_set = xr_instance.create_action_set("gameplay", "Gameplay", 0)?;
         let left_hand_pose = action_set.create_action::<xr::Posef>(
@@ -557,6 +565,9 @@ mod app {
                 frame_state.predicted_display_time,
                 &space,
             )?;
+            let body_frame = body_tracking
+                .as_ref()
+                .and_then(|tracker| tracker.locate(&space, frame_state.predicted_display_time));
             if located_views.len() != 2 {
                 frame_stream.end(frame_state.predicted_display_time, blend_mode, &[])?;
                 continue;
@@ -664,6 +675,90 @@ mod app {
                 && right_hand_location.location_flags.contains(
                     xr::SpaceLocationFlags::POSITION_VALID
                 );
+
+            let tracked_joint = |index: usize| -> Option<Vec3> {
+                body_frame
+                    .as_ref()
+                    .and_then(|frame| frame.positions.get(index).copied().flatten())
+                    .map(|point| point + current_player_offset)
+            };
+
+            let left_foot_probe = physics_world
+                .closest_surface_contact(player + Vec3::new(-0.12, 0.22, 0.02), 0.30)
+                .map(|point| point + Vec3::Y * 0.045)
+                .unwrap_or(player + Vec3::new(-0.12, -0.66, 0.02));
+            let right_foot_probe = physics_world
+                .closest_surface_contact(player + Vec3::new(0.12, 0.22, 0.02), 0.30)
+                .map(|point| point + Vec3::Y * 0.045)
+                .unwrap_or(player + Vec3::new(0.12, -0.66, 0.02));
+
+            // FB body joint set indices 0..69 are the default upper-body set.
+            // The META full-body set appends lower-body joints at 70..83.
+            let tracked_pelvis = tracked_joint(1).unwrap_or(player);
+            let tracked_chest = tracked_joint(5).unwrap_or(head_position - Vec3::Y * 0.24);
+            let tracked_head = tracked_joint(7).unwrap_or(head_position);
+            let tracked_left_hand = tracked_joint(19).unwrap_or(left_hand_stage);
+            let tracked_right_hand = tracked_joint(45).unwrap_or(right_hand_stage);
+            let tracked_left_elbow = tracked_joint(11).unwrap_or(
+                (tracked_chest + tracked_left_hand) * 0.5 + Vec3::new(0.0, 0.0, 0.12)
+            );
+            let tracked_right_elbow = tracked_joint(16).unwrap_or(
+                (tracked_chest + tracked_right_hand) * 0.5 + Vec3::new(0.0, 0.0, 0.12)
+            );
+            let left_ankle_index = 73;
+            let right_ankle_index = 80;
+            let tracked_left_foot = body_frame
+                .as_ref()
+                .filter(|frame| frame.full_body)
+                .and_then(|_| tracked_joint(left_ankle_index))
+                .unwrap_or(left_foot_probe);
+            let tracked_right_foot = body_frame
+                .as_ref()
+                .filter(|frame| frame.full_body)
+                .and_then(|_| tracked_joint(right_ankle_index))
+                .unwrap_or(right_foot_probe);
+
+            let full_body_pose = solve_full_body(
+                FullBodyTargets {
+                    pelvis: tracked_pelvis,
+                    chest: tracked_chest,
+                    head: tracked_head,
+                    hands: [tracked_left_hand, tracked_right_hand],
+                    feet: [tracked_left_foot, tracked_right_foot],
+                    elbow_poles: [tracked_left_elbow, tracked_right_elbow],
+                    knee_poles: [
+                        tracked_pelvis + Vec3::new(-0.14, -0.38, 0.18),
+                        tracked_pelvis + Vec3::new(0.14, -0.38, 0.18),
+                    ],
+                },
+                FullBodyLengths {
+                    upper_arm: 0.31,
+                    lower_arm: 0.29,
+                    upper_leg: 0.46,
+                    lower_leg: 0.44,
+                    shoulder_width: 0.38,
+                    hip_width: 0.26,
+                },
+            );
+
+            if last_input_log.elapsed() >= Duration::from_secs(2) {
+                match (&body_frame, &full_body_pose) {
+                    (Some(frame), Some(pose)) => println!(
+                        "Body tracking confidence={:.2} full_body={} IK=valid knees=({:.2},{:.2})",
+                        frame.confidence,
+                        frame.full_body,
+                        pose.knees[0].y,
+                        pose.knees[1].y
+                    ),
+                    (Some(frame), None) => println!(
+                        "Body tracking active (confidence={:.2}) but IK targets need adjustment.",
+                        frame.confidence
+                    ),
+                    (None, _) => println!(
+                        "Body tracking inactive; controller hands and foot probes are the active targets."
+                    ),
+                }
+            }
 
             let left_hand_rotation = Quat::from_xyzw(
                 left_hand_location.pose.orientation.x,
@@ -891,6 +986,7 @@ mod app {
             frame_waiter,
             frame_stream,
             hand_trackers,
+            body_tracking,
             eye_gaze_space,
             eye_gaze_pose,
             physics_world,
@@ -1171,6 +1267,146 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         )
         .map_err(|error| other_error(&format!("WGSL SPIR-V generation failed: {error}")))?;
         Ok(words)
+    }
+
+    struct BodyTrackingRuntime {
+        functions: xr::raw::BodyTrackingFB,
+        tracker: xr::sys::BodyTrackerFB,
+        joint_count: usize,
+        full_body: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    struct BodyPoseFrame {
+        positions: Vec<Option<Vec3>>,
+        confidence: f32,
+        full_body: bool,
+    }
+
+    impl BodyTrackingRuntime {
+        fn create(
+            entry: &xr::Entry,
+            instance: &xr::Instance,
+            session: &xr::Session<xr::Vulkan>,
+            extension_available: bool,
+            full_body_available: bool,
+        ) -> Option<Self> {
+            if !extension_available {
+                println!("XR_FB_body_tracking unavailable; using tracked hands and foot-probe fallback.");
+                return None;
+            }
+
+            let functions = match unsafe {
+                xr::raw::BodyTrackingFB::load(entry, instance.as_raw())
+            } {
+                Ok(functions) => functions,
+                Err(error) => {
+                    eprintln!("Could not load body-tracking entry points: {error:?}");
+                    return None;
+                }
+            };
+
+            let full_body = full_body_available;
+            let joint_count = if full_body {
+                xr::FullBodyJointMETA::COUNT.into_raw() as usize
+            } else {
+                xr::BodyJointFB::COUNT.into_raw() as usize
+            };
+            let create_info = xr::sys::BodyTrackerCreateInfoFB {
+                ty: xr::sys::BodyTrackerCreateInfoFB::TYPE,
+                next: ptr::null(),
+                body_joint_set: if full_body {
+                    xr::BodyJointSetFB::FULL_BODY_M
+                } else {
+                    xr::BodyJointSetFB::DEFAULT
+                },
+            };
+
+            let mut tracker = xr::sys::BodyTrackerFB::NULL;
+            let result = unsafe {
+                (functions.create_body_tracker)(
+                    session.as_raw(),
+                    &create_info,
+                    &mut tracker,
+                )
+            };
+            if result.into_raw() < 0 {
+                eprintln!(
+                    "Runtime advertised body tracking but tracker creation failed: {result:?}"
+                );
+                return None;
+            }
+
+            println!(
+                "Body tracking active: {joint_count} joints (full_body={full_body})."
+            );
+            Some(Self {
+                functions,
+                tracker,
+                joint_count,
+                full_body,
+            })
+        }
+
+        fn locate(&self, base_space: &xr::Space, time: xr::Time) -> Option<BodyPoseFrame> {
+            let mut raw_joints = vec![
+                xr::sys::BodyJointLocationFB::default();
+                self.joint_count
+            ];
+            let locate_info = xr::sys::BodyJointsLocateInfoFB {
+                ty: xr::sys::BodyJointsLocateInfoFB::TYPE,
+                next: ptr::null(),
+                base_space: base_space.as_raw(),
+                time,
+            };
+            let mut locations = xr::sys::BodyJointLocationsFB {
+                ty: xr::sys::BodyJointLocationsFB::TYPE,
+                next: ptr::null_mut(),
+                is_active: false.into(),
+                confidence: 0.0,
+                joint_count: self.joint_count as u32,
+                joint_locations: raw_joints.as_mut_ptr(),
+                skeleton_changed_count: 0,
+                time,
+            };
+
+            let result = unsafe {
+                (self.functions.locate_body_joints)(
+                    self.tracker,
+                    &locate_info,
+                    &mut locations,
+                )
+            };
+            if result.into_raw() < 0 || !bool::from(locations.is_active) {
+                return None;
+            }
+
+            let available = (locations.joint_count as usize).min(raw_joints.len());
+            let mut positions = vec![None; self.joint_count];
+            for (index, joint) in raw_joints.iter().take(available).enumerate() {
+                if joint.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID) {
+                    let position = joint.pose.position;
+                    let point = Vec3::new(position.x, position.y, position.z);
+                    if point.is_finite() {
+                        positions[index] = Some(point);
+                    }
+                }
+            }
+
+            Some(BodyPoseFrame {
+                positions,
+                confidence: locations.confidence.clamp(0.0, 1.0),
+                full_body: self.full_body,
+            })
+        }
+    }
+
+    impl Drop for BodyTrackingRuntime {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = (self.functions.destroy_body_tracker)(self.tracker);
+            }
+        }
     }
 
     fn pinch_grip(joints: Option<&xr::HandJointLocations>) -> Option<f32> {
