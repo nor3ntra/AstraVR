@@ -698,8 +698,8 @@ mod app {
 
     fn pinch_grip(joints: Option<&xr::HandJointLocations>) -> Option<f32> {
         let joints = joints?;
-        let thumb = joints[xr::HandJoint::THUMB_TIP as usize].pose.position;
-        let index = joints[xr::HandJoint::INDEX_TIP as usize].pose.position;
+        let thumb = joints[xr::HandJoint::THUMB_TIP].pose.position;
+        let index = joints[xr::HandJoint::INDEX_TIP].pose.position;
         let dx = thumb.x - index.x;
         let dy = thumb.y - index.y;
         let dz = thumb.z - index.z;
