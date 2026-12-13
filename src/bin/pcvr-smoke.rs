@@ -157,19 +157,39 @@ mod app {
 
         // Use the Vulkan device selected by OpenXR for this headset/runtime.
         let vk_entry = unsafe { VulkanEntry::load()? };
-        let requested_vk_version = vk::make_api_version(0, 1, 1, 0);
-        let requested_xr_version = xr::Version::new(1, 1, 0);
         let requirements = xr_instance.graphics_requirements::<xr::Vulkan>(system)?;
-        if requested_xr_version < requirements.min_api_version_supported
-            || requested_xr_version.major() > requirements.max_api_version_supported.major()
-        {
+        let vulkan_1_1 = xr::Version::new(1, 1, 0);
+        let vulkan_1_2 = xr::Version::new(1, 2, 0);
+
+        let selected_vk_version = if requirements.max_api_version_supported >= vulkan_1_2 {
+            vulkan_1_2
+        } else if requirements.max_api_version_supported >= vulkan_1_1 {
+            eprintln!(
+                "Runtime Vulkan maximum is {}; using 1.1. FSR SDK Vulkan integration will remain disabled.",
+                requirements.max_api_version_supported
+            );
+            vulkan_1_1
+        } else {
             return Err(other_error(&format!(
-                "OpenXR requires Vulkan between {} and {}. AstraVR currently requests Vulkan 1.1.",
+                "OpenXR runtime Vulkan maximum {} is below AstraVR's minimum supported 1.1.",
+                requirements.max_api_version_supported
+            )));
+        };
+
+        if selected_vk_version < requirements.min_api_version_supported {
+            return Err(other_error(&format!(
+                "OpenXR requires Vulkan between {} and {}, but AstraVR's compatible choices are 1.1 or 1.2.",
                 requirements.min_api_version_supported,
                 requirements.max_api_version_supported
             )));
         }
 
+        let requested_vk_version = vk::make_api_version(
+            0,
+            selected_vk_version.major(),
+            selected_vk_version.minor(),
+            selected_vk_version.patch(),
+        );
         let app_info = vk::ApplicationInfo::default()
             .application_version(1)
             .engine_version(1)
@@ -202,6 +222,7 @@ mod app {
         let gpu_name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
             .to_string_lossy();
         println!("OpenXR-selected Vulkan GPU: {gpu_name}");
+        println!("Negotiated Vulkan API: {}.{}.{}", selected_vk_version.major(), selected_vk_version.minor(), selected_vk_version.patch());
 
         let queue_family_index = unsafe {
             vk_instance
