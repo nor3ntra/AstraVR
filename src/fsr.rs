@@ -107,7 +107,8 @@ impl FsrRuntime {
 
         let mut version_ids = vec![0_u64; count];
         let mut version_names = vec![ptr::null::<c_char>(); count];
-        descriptor.output_count = &mut (count as u64);
+        let mut output_count = count as u64;
+        descriptor.output_count = &mut output_count;
         descriptor.version_ids = version_ids.as_mut_ptr();
         descriptor.version_names = version_names.as_mut_ptr();
 
