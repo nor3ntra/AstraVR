@@ -1,56 +1,39 @@
 # Windows PCVR implementation notes
 
-## Runtime and graphics setup
+## Runtime bring-up
 
-VDXR is selected through Virtual Desktop Streamer. AstraVR uses the system OpenXR loader and discovers the active runtime at startup; it does not bundle or hard-code VDXR.
+VDXR is selected through Virtual Desktop Streamer. AstraVR uses the system OpenXR loader and discovers the active runtime; it does not bundle or hard-code VDXR.
 
-The smoke app requires `XR_KHR_vulkan_enable2`, asks OpenXR for the runtime-compatible Vulkan device, creates a Vulkan session, and submits one color swapchain per stereo eye. It compiles an embedded WGSL diagnostic shader to SPIR-V with Naga and draws a triangle to each eye. It currently waits for the Vulkan graphics queue to become idle after each eye. That is deliberately conservative bring-up synchronization, not a production frame loop.
+The executable requires `XR_KHR_vulkan_enable2`, negotiates a Vulkan API version with the runtime (preferring 1.2 for the AMD FSR SDK path, with a 1.1 fallback), requests the runtime-selected physical device, creates a Vulkan session, and submits one color swapchain per stereo eye. The renderer has per-eye depth attachments, a WGSL-to-SPIR-V shader path, and a CPU-uploaded triangle-list mesh buffer.
 
-## Tracking features
+## Tracking and player loop
 
-- Controller pose, squeeze and thumbstick actions are always the baseline input path.
-- `XR_EXT_hand_tracking` is enabled only when advertised. Thumb/index distance supplies a pinch grip fallback.
-- `XR_EXT_eye_gaze_interaction` is enabled only when advertised. Gaze pose is read for diagnostics; it is not yet used for shading-rate decisions.
-- `XR_FB_body_tracking` is enabled only when advertised. `XR_META_body_tracking_full_body` is also enabled when available and requests the 84-joint set. Without it, the app uses available upper-body tracking plus foot-ground probes.
-- Runtime tracking quality and joint validity must be respected. Do not assume every headset exposes hand, eye or full-body data.
+- Controller grip poses, squeeze values, and thumbsticks are the baseline.
+- `XR_EXT_hand_tracking` is optional; thumb/index distance supplies pinch grip.
+- `XR_EXT_eye_gaze_interaction` is optional; gaze is read as a tracked pose. It is not yet connected to a shading-rate system.
+- `XR_FB_body_tracking` is optional. `XR_META_body_tracking_full_body` enables the extended lower-body set when advertised.
+- Rapier 0.28 provides the collision world, kinematic capsule movement, slope handling, ground snap, and hand contact queries. Anchored hand movement feeds the same capsule collision path.
+- Generic prop grabbing preserves the hand-local grip offset and applies a bounded release velocity.
 
-## Player physics and interaction
+## Avatar pipeline
 
-Rapier 0.28 supplies the rigid-body scene, fixed-step gravity, a capsule character controller with slope limits/ground snapping, hand-surface contact queries, and generic dynamic props.
+The ufbx importer copies FBX hierarchy transforms, triangle-corner geometry, normals, UVs, skin clusters and blend-shape position offsets into Rust-owned buffers. The semantic mapper recognizes common humanoid bone labels and derives avatar-relative limb lengths. The CPU skinning preview applies live IK joint translations and bone swing rotations to imported skin weights before the Vulkan vertex buffer is updated.
 
-The player loop uses head-yaw-relative thumbstick movement. Climbing anchors a gripping hand to the nearest scene surface and turns hand movement into bounded player translation, then passes that displacement through the capsule collision controller. The interaction test prop preserves its hand-relative offset when grabbed and inherits bounded hand velocity when released.
+This is a bring-up skinning path. It is not yet the production GPU skinning implementation, complete FBX material pipeline, or full blend-shape animation system. Only user-authorized avatar/outfit assets should be loaded.
 
-Five-finger articulation is a spring-damper pose model driven by controller squeeze or hand pinch. Kinematic collision proxy spheres are updated at the base, joints and tips so they can contact ordinary dynamic props. Constrained rigid finger bone chains are still future work.
+## AMD FSR SDK
 
-## Avatar / FBX pipeline
+When Vulkan 1.2 is available and the official signed AMD Vulkan loader DLL is beside the executable, AstraVR calls the documented FSR API version query with the runtime-selected Vulkan device. It logs the returned provider names and detects FSR 4 provider availability. It does not yet create an FSR upscaler context or dispatch the effect.
 
-The ufbx importer copies data out of the parser scene into engine-owned buffers:
+The documented SDK path needs input color, depth and motion vectors, jitter information, an output resource and appropriate Vulkan synchronization. Do not enable FSR based only on the provider probe.
 
-- Right-handed Y-up metre-space skeleton hierarchy with local and world transforms.
-- Expanded triangle-list mesh vertices, normals and UVs.
-- Skin clusters with inverse-bind transforms and up to four sorted, normalized influences per vertex.
-- Blend-shape target names and per-corner position offsets.
+## Not implemented yet
 
-The app can load a user-supplied authorized model, combine all imported mesh geometry for a static per-eye Vulkan preview, and infer common humanoid bone names and bind-pose limb lengths using:
+- Deferred G-buffer and lighting passes.
+- Active foveated rendering / Vulkan VRS. Eye gaze is only input data at present.
+- FSR upscaler context creation and per-frame dispatch.
+- Collision-enabled rigid-body finger joints.
+- Production GPU skinning and complete material/texture/morph-target rendering.
+- Final performance pacing, motion reprojection validation, and target headset soak testing.
 
-```powershell
-cargo run --release --features pcvr-runtime --bin pcvr-smoke -- --avatar "C:\Models\avatar.fbx"
-```
-
-The next avatar stage is to upload skin weights and inverse-bind data, evaluate the skeletal pose on the GPU, and apply blend-shape weights. The current mesh preview is still unskinned. The user's requested `naoko.fbx` has not been supplied, so there is no asset-specific rig mapping yet.
-
-## FSR and foveation
-
-AstraVR loads AMD's official Vulkan FSR loader and queries provider versions when Vulkan 1.2 is available. This is SDK discovery only: no upscaler context is created and no FSR dispatch is submitted. A real integration still needs the SDK's Vulkan backend/context descriptors, correctly transitioned input/output resources, depth and motion vectors, jitter, and per-frame dispatch. Keep native resolution as the fallback until the SDK path is active.
-
-Eye gaze is only an optional input path today. VDXR's documented extension set does not guarantee runtime-managed foveation. Eye gaze is read when available, but there is no shading-rate image or dynamic rate map yet. Application-side foveation needs a compatible Vulkan fragment-shading-rate feature and a validated gaze-to-rate-map path; otherwise render uniformly.
-
-## Build and hardware test gates
-
-Windows CI performs:
-1. Core Rust tests.
-2. PCVR library tests with Rapier/ufbx enabled.
-3. OpenXR/Vulkan executable compile check.
-4. Windows x64 release build and artifact upload.
-
-Hardware acceptance still needs to verify the active VDXR runtime, headset session startup, visible stereo output, controller actions, hand/body/gaze availability, player collision and climbing, FSR mode, foveation mode, reprojection and frame timing on the target system.
+The current renderer waits for the graphics queue after each eye. It is a correctness-oriented bring-up path, not a performance baseline.
