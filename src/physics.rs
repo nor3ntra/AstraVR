@@ -253,6 +253,18 @@ impl PhysicsWorld {
         ))
     }
 
+    /// Move a held dynamic prop directly to its hand-relative pose before the next simulation step.
+    pub fn set_translation(&mut self, handle: RigidBodyHandle, position: glam::Vec3) -> bool {
+        if !position.is_finite() {
+            return false;
+        }
+        let Some(body) = self.bodies.get_mut(handle) else {
+            return false;
+        };
+        body.set_translation(Vector::new(position.x, position.y, position.z), true);
+        true
+    }
+
     pub fn set_linear_velocity(&mut self, handle: RigidBodyHandle, velocity: glam::Vec3) -> bool {
         let Some(body) = self.bodies.get_mut(handle) else {
             return false;
