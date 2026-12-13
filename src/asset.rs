@@ -205,7 +205,7 @@ pub fn load_fbx(path: impl AsRef<Path>) -> Result<FbxAsset, String> {
             }
         }
 
-        let mut morph_sources = Vec::<(String, ufbx::Ref<ufbx::BlendShape>)>::new();
+        let mut morph_sources = Vec::<(String, &ufbx::BlendShape)>::new();
         for deformer in &mesh.blend_deformers {
             for channel in &deformer.channels {
                 if let Some(shape) = channel.target_shape.as_ref() {
@@ -216,7 +216,7 @@ pub fn load_fbx(path: impl AsRef<Path>) -> Result<FbxAsset, String> {
                     };
                     if !summary.blend_shapes.iter().any(|existing| existing == &name) {
                         summary.blend_shapes.push(name.clone());
-                        morph_sources.push((name, shape.clone()));
+                        morph_sources.push((name, &**shape));
                     }
                 }
             }
